@@ -1,0 +1,19 @@
+[package]
+name = "doomed-egg"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+egglog = { path = "./egglog" }
+iced = { version = "0.12", features = ["canvas", "wgpu"] }
+
+[[bin]]
+name = "doomed-egg"
+path = "src/main.rs"
+
+[dev-dependencies]
+# none
+
+[[test]]
+name = "gui_test"
+path = "tests/gui_test.rs"

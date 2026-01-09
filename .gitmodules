@@ -1,3 +1,6 @@
 [submodule "egglog"]
 	path = egglog
 	url = git@github.com:egraphs-good/egglog.git
+[submodule "doomgeneric"]
+	path = doomgeneric
+	url = git@github.com:ozkl/doomgeneric.git
