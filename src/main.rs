@@ -25,34 +25,70 @@ impl UserDefinedCommand for DrawCommand {
         };
 
         let mut framebuffer = self.framebuffer.lock().unwrap();
-        // Clear framebuffer if needed, or just overwrite
 
-        // Use for_each_row to read directly from the table
-        // Note: we can't easily propagate errors out of the closure if for_each_row doesn't support it well,
-        // but for_each_row returns Result<(), Error> itself.
-        // We'll collect updates and apply them to avoid holding the lock during iteration if strictly needed,
-        // but here it's fine.
+        // DOOM framebuffer specifics:
+        // - Resolution: 640x400 = 256,000 pixels
+        // - Size: 256,000 * 4 bytes = 1,024,000 bytes
+        // - DG_ScreenBuffer pointer stored at 0x810a23d0 (2164925392)
+        // We need to:
+        // 1. Read the pointer value from address 0x810a23d0
+        // 2. Read the framebuffer data starting at that pointer address
+
+        const SCREEN_WIDTH: usize = 640;
+        const SCREEN_HEIGHT: usize = 400;
+        const DG_SCREENBUFFER_PTR_ADDR: i64 = 0x810a23d0;
+
+        // Iterate and find the pointer first
+        let mut screen_buffer_ptr: Option<i64> = None;
         let res = egraph.for_each_row(&func_name, |vals| {
             if vals.len() >= 2 {
-                // Assuming (addr, value) schema
-                // Using eval_i64 which panics on type mismatch - standard for egglog runtime
                 let addr = egraph.eval_i64(vals[0]);
-                let pixel = egraph.eval_i64(vals[1]);
-
-                if addr >= 1 && addr <= 5000 {
-                    if let Some(elem) = framebuffer.get_mut((addr - 1) as usize) {
-                        *elem = pixel as u32;
-                    }
+                if addr == DG_SCREENBUFFER_PTR_ADDR {
+                    screen_buffer_ptr = Some(egraph.eval_i64(vals[1]));
                 }
             }
         });
 
-        match res {
-            Ok(_) => {
-                println!("Draw command executed for table '{}'", func_name);
-                Ok(None)
+        if let Err(e) = res {
+            return Err(e);
+        }
+
+        // If we found the screen buffer pointer, read the framebuffer
+        if let Some(fb_start_addr) = screen_buffer_ptr {
+            println!("DG_ScreenBuffer points to: 0x{:x}", fb_start_addr);
+
+            // Now read the actual framebuffer data
+            let res = egraph.for_each_row(&func_name, |vals| {
+                if vals.len() >= 2 {
+                    let addr = egraph.eval_i64(vals[0]);
+
+                    // Check if this address is within the framebuffer range
+                    if addr >= fb_start_addr
+                        && addr < fb_start_addr + (SCREEN_WIDTH * SCREEN_HEIGHT * 4) as i64
+                    {
+                        let pixel = egraph.eval_i64(vals[1]);
+                        let offset = ((addr - fb_start_addr) / 4) as usize;
+
+                        if offset < SCREEN_WIDTH * SCREEN_HEIGHT {
+                            if let Some(elem) = framebuffer.get_mut(offset) {
+                                *elem = pixel as u32;
+                            }
+                        }
+                    }
+                }
+            });
+
+            match res {
+                Ok(_) => {
+                    let non_zero = framebuffer.iter().filter(|&&x| x != 0).count();
+                    println!("Draw command executed - {} non-zero pixels", non_zero);
+                    Ok(None)
+                }
+                Err(e) => Err(e),
             }
-            Err(e) => Err(e),
+        } else {
+            println!("Warning: DG_ScreenBuffer pointer not found in memory");
+            Ok(None)
         }
     }
 }
@@ -107,8 +143,9 @@ impl canvas::Program<()> for FrameProgram {
     ) -> Vec<canvas::Geometry> {
         let mut frame = canvas::Frame::new(renderer, bounds.size());
 
-        const WIDTH: usize = 100;
-        const HEIGHT: usize = 50;
+        // DOOM resolution: 640x400
+        const WIDTH: usize = 640;
+        const HEIGHT: usize = 400;
         let pixel_width = bounds.width / WIDTH as f32;
         let pixel_height = bounds.height / HEIGHT as f32;
 
@@ -139,7 +176,8 @@ fn load_framebuffer_from_egglog(
     println!("Loading egglog file: {}", egglog_file);
 
     let mut egraph = EGraph::default();
-    let framebuffer = Arc::new(Mutex::new(vec![0u32; 5000]));
+    // DOOM resolution: 640x400 = 256,000 pixels
+    let framebuffer = Arc::new(Mutex::new(vec![0u32; 640 * 400]));
 
     let draw_cmd = DrawCommand {
         framebuffer: framebuffer.clone(),
@@ -165,8 +203,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let settings = iced::Settings {
         window: iced::window::Settings {
-            size: Size::new(480.0, 640.0),
-            resizable: false,
+            size: Size::new(640.0, 400.0), // DOOM resolution
+            resizable: true,
             ..Default::default()
         },
         flags: framebuffer.clone(),
