@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
-egglog = { path = "./egglog" }
+egglog = { git = "https://github.com/eytans/egglog.git", branch = "eytan/support_draw" }
 iced = { version = "0.12", features = ["canvas", "wgpu"] }
 image = "0.24"
 
