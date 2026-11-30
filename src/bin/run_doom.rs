@@ -1,115 +1,63 @@
-use egglog::{
-    ast::{Expr, Literal},
-    CommandOutput, EGraph, Error, UserDefinedCommand,
+use doomed_egg::{
+    copy_framebuffer_from_data, framebuffer_to_rgba_bytes, load_degg_into_egraph, read_pc,
+    read_word, DrawCommand, SyscallHost, DG_SCREENBUFFER_PTR_ADDR, SCREEN_HEIGHT, SCREEN_PIXELS,
+    SCREEN_WIDTH,
 };
+use egglog::EGraph;
 use image::{ImageBuffer, Rgba};
 use std::env;
 use std::fs;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-
-struct DrawCommand {
-    framebuffer: Arc<Mutex<Vec<u32>>>,
-}
-
-impl UserDefinedCommand for DrawCommand {
-    fn update(&self, egraph: &mut EGraph, args: &[Expr]) -> Result<Option<CommandOutput>, Error> {
-        let func_name = match args.get(0) {
-            Some(Expr::Lit(_, Literal::String(s))) => s.to_string(),
-            _ => {
-                return Err(Error::BackendError(
-                    "Expected string literal as first argument".into(),
-                ))
-            }
-        };
-
-        let mut framebuffer = self.framebuffer.lock().unwrap();
-
-        const SCREEN_WIDTH: usize = 640;
-        const SCREEN_HEIGHT: usize = 400;
-        const DG_SCREENBUFFER_PTR_ADDR: i64 = 0x810a23d0;
-
-        let mut screen_buffer_ptr: Option<i64> = None;
-        let res = egraph.for_each_row(&func_name, |vals| {
-            if vals.len() >= 2 {
-                let addr = egraph.eval_i64(vals[0]);
-                if addr == DG_SCREENBUFFER_PTR_ADDR {
-                    screen_buffer_ptr = Some(egraph.eval_i64(vals[1]));
-                }
-            }
-        });
-
-        if let Err(e) = res {
-            return Err(e);
-        }
-
-        if let Some(fb_start_addr) = screen_buffer_ptr {
-            println!("DG_ScreenBuffer points to: 0x{:x}", fb_start_addr);
-
-            let res = egraph.for_each_row(&func_name, |vals| {
-                if vals.len() >= 2 {
-                    let addr = egraph.eval_i64(vals[0]);
-
-                    if addr >= fb_start_addr
-                        && addr < fb_start_addr + (SCREEN_WIDTH * SCREEN_HEIGHT * 4) as i64
-                    {
-                        let pixel = egraph.eval_i64(vals[1]);
-                        let offset = ((addr - fb_start_addr) / 4) as usize;
-
-                        if offset < SCREEN_WIDTH * SCREEN_HEIGHT {
-                            if let Some(elem) = framebuffer.get_mut(offset) {
-                                *elem = pixel as u32;
-                            }
-                        }
-                    }
-                }
-            });
-
-            match res {
-                Ok(_) => {
-                    let non_zero = framebuffer.iter().filter(|&&x| x != 0).count();
-                    println!("Draw command executed - {} non-zero pixels", non_zero);
-                    Ok(None)
-                }
-                Err(e) => Err(e),
-            }
-        } else {
-            println!("Warning: DG_ScreenBuffer pointer not found in memory");
-            Ok(None)
-        }
-    }
-}
+use std::time::Instant;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = env::args().collect();
 
     if args.len() < 2 {
-        eprintln!("Usage: {} <egglog_file> [output_image.png]", args[0]);
+        eprintln!(
+            "Usage:\n  {} <egglog_file> [output_image.png]\n  {} --bench <doom.degg|doom.egg> <steps> [output_image.png]",
+            args[0], args[0]
+        );
         std::process::exit(1);
     }
 
+    if args[1] == "--bench" || args[1] == "--play" {
+        if args.len() < 4 {
+            eprintln!(
+                "Usage: {} --bench|--play <doom.degg|doom.egg> <steps> [output_image.png]",
+                args[0]
+            );
+            std::process::exit(1);
+        }
+        let auto_play = args[1] == "--play";
+        let input_file = &args[2];
+        let steps: usize = args[3].parse()?;
+        let output_image = args.get(4).map(String::as_str);
+        return run_bench(input_file, steps, output_image, auto_play);
+    }
+
     let egglog_file = &args[1];
-    let output_image = if args.len() >= 3 {
-        Some(&args[2])
-    } else {
-        None
-    };
+    let output_image = args.get(2);
 
     println!("Loading egglog file: {}", egglog_file);
 
     let mut egraph = EGraph::default();
-    let framebuffer = Arc::new(Mutex::new(vec![0u32; 640 * 400]));
+    let framebuffer = Arc::new(Mutex::new(vec![0u32; SCREEN_PIXELS]));
 
-    let draw_cmd = DrawCommand {
-        framebuffer: framebuffer.clone(),
-    };
+    let draw_cmd = DrawCommand::new(framebuffer.clone());
     egraph.add_command("draw".to_string(), Arc::new(draw_cmd))?;
 
     let program_text = fs::read_to_string(egglog_file)?;
 
     println!("Running egglog program...");
-    let start = std::time::Instant::now();
-    egraph.parse_and_run_program(Some(egglog_file.to_string()), &program_text)?;
+    let start = Instant::now();
+    let outputs = egraph.parse_and_run_program(Some(egglog_file.to_string()), &program_text)?;
     let elapsed = start.elapsed();
+
+    for out in outputs {
+        println!("{}", out);
+    }
 
     println!("Ran egglog program successfully in {:?}", elapsed);
 
@@ -117,30 +65,144 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let non_zero = fb.iter().filter(|&&x| x != 0).count();
     println!(
         "Framebuffer has {} non-zero pixels out of {}",
-        non_zero,
-        640 * 400
+        non_zero, SCREEN_PIXELS
     );
 
     if let Some(output_path) = output_image {
-        println!("Creating image...");
-        let mut img: ImageBuffer<Rgba<u8>, Vec<u8>> = ImageBuffer::new(640, 400);
-
-        for (i, &pixel_value) in fb.iter().enumerate().take(640 * 400) {
-            let x = (i % 640) as u32;
-            let y = (i / 640) as u32;
-
-            let r = ((pixel_value >> 16) & 0xFF) as u8;
-            let g = ((pixel_value >> 8) & 0xFF) as u8;
-            let b = (pixel_value & 0xFF) as u8;
-            let a = 255u8;
-
-            img.put_pixel(x, y, Rgba([r, g, b, a]));
-        }
-
-        println!("Saving image to: {}", output_path);
-        img.save(output_path)?;
-        println!("Image saved successfully!");
+        save_png(&fb, output_path)?;
     }
 
+    Ok(())
+}
+
+fn run_bench(
+    input_file: &str,
+    steps: usize,
+    output_image: Option<&str>,
+    auto_play: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    println!("Loading: {}", input_file);
+    let mut egraph = EGraph::default();
+    let framebuffer = Arc::new(Mutex::new(vec![0u32; SCREEN_PIXELS]));
+    egraph.add_command(
+        "draw".to_string(),
+        Arc::new(DrawCommand::new(framebuffer.clone())),
+    )?;
+
+    let t_load = Instant::now();
+    if input_file.ends_with(".degg") {
+        let (ni, nd) = load_degg_into_egraph(&mut egraph, "riscv.egg", input_file)?;
+        println!(
+            "Loaded binary .degg ({} instrs, {} data words) in {:?}",
+            ni,
+            nd,
+            t_load.elapsed()
+        );
+    } else {
+        let program_text = fs::read_to_string(input_file)?;
+        egraph.parse_and_run_program(Some(input_file.to_string()), &program_text)?;
+        println!("Loaded .egg program in {:?}", t_load.elapsed());
+    }
+
+    // For DOOM images starting at 0x80000000, fast-forward past _start's 17M-step
+    // BSS clear loop (0x80000028) since sparse `:default 0` RAM is already zeroed.
+    if input_file.contains("doom") && read_pc(&egraph) == Some(0x80000000) {
+        egraph.set_i64("reg", &[2], 0x84000000)?;
+        egraph.set_i64("pc", &[], 0x80000028)?;
+    }
+
+    let wad_dirs = vec![PathBuf::from("."), PathBuf::from("doomgeneric")];
+    let mut host = SyscallHost::new(framebuffer.clone(), wad_dirs);
+
+    println!("Executing up to {} depth-first egglog steps...", steps);
+    let t_exec = Instant::now();
+    let (ran_steps, frames) = if !auto_play {
+        host.run_steps_df(&mut egraph, steps)?
+    } else {
+        // Scripted interactive gameplay: press Enter across menu screens to start E1M1,
+        // then walk forward and fire!
+        let mut total_ran = 0usize;
+        let mut total_frames = 0u64;
+        let mut injected_stage = 0u64;
+        while total_ran < steps && !host.exited {
+            let chunk = (steps - total_ran).min(250_000);
+            let (ran, f) = host.run_steps_df(&mut egraph, chunk)?;
+            total_ran += ran;
+            total_frames += f;
+            if ran == 0 {
+                break;
+            }
+            if host.frame_count > injected_stage {
+                injected_stage = host.frame_count;
+                match host.frame_count {
+                    // Frame 1: open main menu, Frame 2: New Game, Frame 3: Episode 1, Frame 4: Hurt Me Plenty
+                    1 | 2 | 3 | 4 => {
+                        host.push_key(true, 13);  // Enter down
+                        host.push_key(false, 13); // Enter up
+                    }
+                    // After melt wipe completes (~frame 24), walk forward (0xad) and fire (0xa3)!
+                    25 => {
+                        host.push_key(true, 0xad);
+                        host.push_key(true, 0xa3);
+                    }
+                    28 => {
+                        host.push_key(false, 0xa3);
+                        host.push_key(false, 0xad);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        (total_ran, total_frames)
+    };
+    let exec_elapsed = t_exec.elapsed();
+
+    let steps_per_sec = ran_steps as f64 / exec_elapsed.as_secs_f64();
+    println!(
+        "Executed {} steps in {:?} ({:.1} steps/sec, {} frames drawn)",
+        ran_steps, exec_elapsed, steps_per_sec, frames
+    );
+    if let Some(pc) = read_pc(&egraph) {
+        println!("  pc = 0x{:08x} ({})", pc as u32, pc);
+        if pc == 0 {
+            for r in 1..32 {
+                let v = doomed_egg::read_reg(&egraph, r);
+                if v != 0 {
+                    println!("    x{:02} = 0x{:08x} ({})", r, v, v as i32);
+                }
+            }
+        }
+    }
+    let ptr = read_word(&egraph, DG_SCREENBUFFER_PTR_ADDR);
+    println!("  DG_ScreenBuffer = 0x{:08x}", ptr);
+
+    let t_draw = Instant::now();
+    {
+        let mut fb = framebuffer.lock().unwrap();
+        let nz = copy_framebuffer_from_data(&egraph, &mut fb).unwrap_or(0);
+        println!(
+            "Framebuffer copy elapsed: {:?} ({} non-zero pixels)",
+            t_draw.elapsed(),
+            nz
+        );
+    }
+
+    if let Some(output_path) = output_image {
+        let fb = framebuffer.lock().unwrap();
+        save_png(&fb, output_path)?;
+    }
+
+    Ok(())
+}
+
+fn save_png(fb: &[u32], output_path: &str) -> Result<(), Box<dyn std::error::Error>> {
+    println!("Creating image...");
+    let rgba = framebuffer_to_rgba_bytes(fb);
+    let img: ImageBuffer<Rgba<u8>, Vec<u8>> =
+        ImageBuffer::from_raw(SCREEN_WIDTH as u32, SCREEN_HEIGHT as u32, rgba)
+            .expect("framebuffer dimensions match RGBA buffer length");
+    println!("Saving image to: {}", output_path);
+    img.save(output_path)?;
+    println!("Image saved successfully!");
     Ok(())
 }

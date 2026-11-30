@@ -1,1 +1,6 @@
 target
+*.wad
+*.WAD
+*.png
+.default.cfg
+.savegame/

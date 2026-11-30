@@ -1,1054 +1,720 @@
 #!/usr/bin/env python3
 """
-Script to parse RISC-V assembly (.asm) file and convert to .egg format instructions.
+Parse any RV32I RISC-V assembly (.asm from objdump -d) and emit optimized
+12-table pure-egglog instructions + sparse non-zero data entries.
+
+Features:
+- Compact 7-class RV32I packed encoding (`op-alu-i`, `op-alu-r`, `op-load`,
+  `op-store`, `op-branch`, `op-jump`, `op-ecall`)
+- Optional scripted general RV32I macro-op fusion (`op-li32`, `op-lui-lw`,
+  `op-shadd`, `op-mv-jal`, `op-addi-bne`)—always preserves the unfused second
+  instruction at `addr + 4` so arbitrary direct or indirect `JALR` jumps remain
+  100% sound.
+- Sparse non-zero `(set (data addr) word)` emission (zero BSS bloat; `riscv.egg`
+  uses `:default 0` read-only lookup across the full 4 GB address space).
+- Optional `--emit-bin <path>` writes a tiny binary snapshot for sub-100ms
+  direct Rust loading into egglog tables (zero S-expression parsing overhead).
 """
 
+import argparse
+import os
 import re
+import struct
+import subprocess
 import sys
+import tempfile
+from dataclasses import dataclass
 from typing import Dict, List, Optional, Tuple
 
-# RISC-V register mapping
 REGISTERS = {
-    "zero": 0,
-    "x0": 0,
-    "ra": 1,
-    "x1": 1,
-    "sp": 2,
-    "x2": 2,
-    "gp": 3,
-    "x3": 3,
-    "tp": 4,
-    "x4": 4,
-    "t0": 5,
-    "x5": 5,
-    "t1": 6,
-    "x6": 6,
-    "t2": 7,
-    "x7": 7,
-    "s0": 8,
-    "fp": 8,
-    "x8": 8,
-    "s1": 9,
-    "x9": 9,
-    "a0": 10,
-    "x10": 10,
-    "a1": 11,
-    "x11": 11,
-    "a2": 12,
-    "x12": 12,
-    "a3": 13,
-    "x13": 13,
-    "a4": 14,
-    "x14": 14,
-    "a5": 15,
-    "x15": 15,
-    "a6": 16,
-    "x16": 16,
-    "a7": 17,
-    "x17": 17,
-    "s2": 18,
-    "x18": 18,
-    "s3": 19,
-    "x19": 19,
-    "s4": 20,
-    "x20": 20,
-    "s5": 21,
-    "x21": 21,
-    "s6": 22,
-    "x22": 22,
-    "s7": 23,
-    "x23": 23,
-    "s8": 24,
-    "x24": 24,
-    "s9": 25,
-    "x25": 25,
-    "s10": 26,
-    "x26": 26,
-    "s11": 27,
-    "x27": 27,
-    "t3": 28,
-    "x28": 28,
-    "t4": 29,
-    "x29": 29,
-    "t5": 30,
-    "x30": 30,
-    "t6": 31,
-    "x31": 31,
+    "zero": 0, "x0": 0,
+    "ra": 1,   "x1": 1,
+    "sp": 2,   "x2": 2,
+    "gp": 3,   "x3": 3,
+    "tp": 4,   "x4": 4,
+    "t0": 5,   "x5": 5,
+    "t1": 6,   "x6": 6,
+    "t2": 7,   "x7": 7,
+    "s0": 8,   "fp": 8,  "x8": 8,
+    "s1": 9,   "x9": 9,
+    "a0": 10,  "x10": 10,
+    "a1": 11,  "x11": 11,
+    "a2": 12,  "x12": 12,
+    "a3": 13,  "x13": 13,
+    "a4": 14,  "x14": 14,
+    "a5": 15,  "x15": 15,
+    "a6": 16,  "x16": 16,
+    "a7": 17,  "x17": 17,
+    "s2": 18,  "x18": 18,
+    "s3": 19,  "x19": 19,
+    "s4": 20,  "x20": 20,
+    "s5": 21,  "x21": 21,
+    "s6": 22,  "x22": 22,
+    "s7": 23,  "x23": 23,
+    "s8": 24,  "x24": 24,
+    "s9": 25,  "x25": 25,
+    "s10": 26, "x26": 26,
+    "s11": 27, "x27": 27,
+    "t3": 28,  "x28": 28,
+    "t4": 29,  "x29": 29,
+    "t5": 30,  "x30": 30,
+    "t6": 31,  "x31": 31,
 }
 
+# Mapping from RV32I mnemonic -> (tag, subop)
+OP_MAP: Dict[str, Tuple[int, int]] = {
+    "ADDI":  (0, 0),
+    "LW":    (1, 0),
+    "SW":    (2, 0),
+    "BEQ":   (3, 0),
+    "BNE":   (3, 1),
+    "BLT":   (3, 2),
+    "BGE":   (3, 3),
+    "BLTU":  (3, 4),
+    "BGEU":  (3, 5),
+    "ADD":   (4, 0),
+    "SUB":   (4, 1),
+    "SLL":   (4, 2),
+    "SLT":   (4, 3),
+    "SLTU":  (4, 4),
+    "XOR":   (4, 5),
+    "SRL":   (4, 6),
+    "SRA":   (4, 7),
+    "OR":    (4, 8),
+    "AND":   (4, 9),
+    "SLTI":  (5, 1),
+    "SLTIU": (5, 2),
+    "XORI":  (5, 3),
+    "ORI":   (5, 4),
+    "ANDI":  (5, 5),
+    "SLLI":  (5, 6),
+    "SRLI":  (5, 7),
+    "SRAI":  (5, 8),
+    "LUI":   (5, 9),
+    "AUIPC": (5, 10),
+    "JAL":   (6, 0),
+    "JALR":  (6, 1),
+    "FENCE": (6, 2),
+    "LH":    (7, 1),
+    "LHU":   (7, 2),
+    "LB":    (7, 3),
+    "LBU":   (7, 4),
+    "SH":    (8, 1),
+    "SB":    (8, 2),
+    "ECALL": (9, 0),
+}
 
-def parse_immediate(imm_str: str) -> int:
-    """Parse immediate value, handling hex and decimal, with optional trailing text."""
-    # Take only the first part before any space or other separator
-    imm_str = imm_str.split()[0].split("<")[0].strip()
+TAG_ADDI = 0
+TAG_LW = 1
+TAG_SW = 2
+TAG_BRANCH = 3
+TAG_ALU_R = 4
+TAG_ALU_I_OTH = 5
+TAG_JUMP = 6
+TAG_LOAD_SUB = 7
+TAG_STORE_SUB = 8
+TAG_ECALL = 9
+TAG_LI32 = 10
+TAG_LUI_LW = 11
+TAG_SHADD = 12
+TAG_MV_JAL = 13
+TAG_ADDI_BNE = 14
+TAG_EXT_MACRO = 15
 
-    # Check if it looks like hex (contains a-f or A-F, or is a long number)
-    looks_like_hex = any(c in "abcdefABCDEF" for c in imm_str) or (
-        len(imm_str) > 6 and imm_str.replace("-", "").isdigit()
+EXT_ADDI_ADDI = 0
+EXT_LW_LW = 1
+EXT_SW_SW = 2
+EXT_LW_ADDI = 3
+EXT_ADDI_SW = 4
+EXT_SW_ADDI = 5
+
+
+@dataclass
+class DecodedInstr:
+    addr: int
+    mnemonic: str  # canonical RV32I mnemonic (key in OP_MAP)
+    rd: int = 0
+    rs1: int = 0
+    rs2: int = 0
+    imm: int = 0
+
+    def packed(self) -> int:
+        tag, sub = OP_MAP[self.mnemonic]
+        if tag in (TAG_ADDI, TAG_LW):
+            return (self.imm << 14) | ((self.rs1 & 31) << 9) | ((self.rd & 31) << 4) | tag
+        if tag == TAG_SW:
+            return (self.imm << 14) | ((self.rs2 & 31) << 9) | ((self.rs1 & 31) << 4) | tag
+        if tag == TAG_BRANCH:
+            return (
+                (self.imm << 17)
+                | ((self.rs2 & 31) << 12)
+                | ((self.rs1 & 31) << 7)
+                | ((sub & 7) << 4)
+                | tag
+            )
+        if tag == TAG_ALU_R:
+            return (
+                ((self.rs2 & 31) << 18)
+                | ((self.rs1 & 31) << 13)
+                | ((self.rd & 31) << 8)
+                | ((sub & 15) << 4)
+                | tag
+            )
+        if tag == TAG_ALU_I_OTH:
+            return (
+                (self.imm << 18)
+                | ((self.rs1 & 31) << 13)
+                | ((self.rd & 31) << 8)
+                | ((sub & 15) << 4)
+                | tag
+            )
+        if tag == TAG_JUMP:
+            return (
+                (self.imm << 16)
+                | ((self.rs1 & 31) << 11)
+                | ((self.rd & 31) << 6)
+                | ((sub & 3) << 4)
+                | tag
+            )
+        if tag == TAG_LOAD_SUB:
+            return (
+                (self.imm << 17)
+                | ((self.rs1 & 31) << 12)
+                | ((self.rd & 31) << 7)
+                | ((sub & 7) << 4)
+                | tag
+            )
+        if tag == TAG_STORE_SUB:
+            return (
+                (self.imm << 16)
+                | ((self.rs2 & 31) << 11)
+                | ((self.rs1 & 31) << 6)
+                | ((sub & 3) << 4)
+                | tag
+            )
+        if tag == TAG_ECALL:
+            return TAG_ECALL
+        raise ValueError(f"Unhandled tag {tag} for {self.mnemonic}")
+
+
+def pack_li32(rd: int, val32: int, tag: int = TAG_LI32) -> int:
+    return ((val32 & 0xFFFFFFFF) << 9) | ((rd & 31) << 4) | tag
+
+
+def pack_shadd(rd: int, rs1: int, rs2: int, sh: int) -> int:
+    return (
+        ((sh & 31) << 19)
+        | ((rs2 & 31) << 14)
+        | ((rs1 & 31) << 9)
+        | ((rd & 31) << 4)
+        | TAG_SHADD
     )
 
+
+def pack_mv_jal(rd_mv: int, rs1_mv: int, rd_jal: int, off: int) -> int:
+    return (
+        (off << 19)
+        | ((rd_jal & 31) << 14)
+        | ((rs1_mv & 31) << 9)
+        | ((rd_mv & 31) << 4)
+        | TAG_MV_JAL
+    )
+
+
+def pack_addi_bne(r: int, rs2: int, imm8: int, off: int) -> int:
+    return (
+        (off << 22)
+        | ((imm8 & 255) << 14)
+        | ((rs2 & 31) << 9)
+        | ((r & 31) << 4)
+        | TAG_ADDI_BNE
+    )
+
+
+def pack_ext_pair(sub: int, fa: int, fb: int, fc: int, fd: int, imm1: int, imm2: int) -> int:
+    return (
+        (imm2 << 39)
+        | ((imm1 & 4095) << 27)
+        | ((fd & 31) << 22)
+        | ((fc & 31) << 17)
+        | ((fb & 31) << 12)
+        | ((fa & 31) << 7)
+        | ((sub & 7) << 4)
+        | TAG_EXT_MACRO
+    )
+
+
+def parse_immediate(imm_str: str, force_hex: bool = False) -> int:
+    tok = imm_str.split()[0].split("<")[0].strip()
+    if force_hex or tok.startswith(("0x", "-0x", "0X", "-0X")):
+        return int(tok, 16)
+    looks_like_hex = any(c in "abcdefABCDEF" for c in tok) or (
+        len(tok) > 6 and tok.lstrip("-").isdigit()
+    )
     if looks_like_hex:
-        # Try hex first
         try:
-            return int(imm_str, 16)
+            return int(tok, 16)
         except ValueError:
             pass
-
-    # Try decimal
     try:
-        return int(imm_str)
+        return int(tok, 10)
     except ValueError:
-        # Try hex as fallback
-        try:
-            return int(imm_str, 16)
-        except ValueError:
-            raise ValueError(f"Cannot parse immediate: {imm_str}")
+        return int(tok, 16)
 
 
 def parse_register(reg_str: str) -> int:
-    """Parse register name to number."""
     if reg_str in REGISTERS:
         return REGISTERS[reg_str]
     raise ValueError(f"Unknown register: {reg_str}")
 
 
-def parse_instruction(line: str) -> Optional[Tuple[int, str]]:
-    """
-    Parse a single assembly instruction line.
-    Returns (address, egg_instruction) or None if not an instruction.
-    """
-    # Match pattern: address: hex_bytes instruction operands
-    pattern = r"^([0-9a-f]+):\s+([0-9a-f]+)\s+(.+)$"
-    match = re.match(pattern, line.strip())
+def parse_mem_operand(op_str: str) -> Tuple[int, int]:
+    m = re.match(r"(-?\w+)\((\w+)\)", op_str)
+    if not m:
+        raise ValueError(f"Invalid memory operand: {op_str}")
+    return parse_immediate(m.group(1)), parse_register(m.group(2))
+
+
+def parse_instruction(line: str) -> Optional[DecodedInstr]:
+    match = re.match(r"^([0-9a-f]+):\s+([0-9a-f]+)\s+(.+)$", line.strip())
     if not match:
         return None
 
     addr_hex, hex_bytes, instr_part = match.groups()
-    address = int(addr_hex, 16)  # Keep actual address (0x80000000-based)
+    # Skip 2-byte non-RV32I data / compressed artifacts in embedded .rodata
+    if len(hex_bytes) != 8:
+        return None
+    address = int(addr_hex, 16)
+    if (address & 3) != 0:
+        return None
 
-    # Split instruction and operands - operands may contain commas
-    parts = instr_part.split(None, 1)  # Split only on first space
+    parts = instr_part.split(None, 1)
     if not parts:
         return None
 
     mnemonic = parts[0].upper()
+    operands: List[str] = []
     if len(parts) > 1:
-        operands_str = parts[1]
-        # Remove comments (anything after #)
-        operands_str = operands_str.split("#")[0].strip()
-        # Split operands by comma, but handle parentheses
-        operands = []
+        operands_str = parts[1].split("#")[0].strip()
         current = ""
         paren_depth = 0
-        for char in operands_str:
-            if char == "(":
+        for ch in operands_str:
+            if ch == "(":
                 paren_depth += 1
-                current += char
-            elif char == ")":
+                current += ch
+            elif ch == ")":
                 paren_depth -= 1
-                current += char
-            elif char == "," and paren_depth == 0:
+                current += ch
+            elif ch == "," and paren_depth == 0:
                 operands.append(current.strip())
                 current = ""
             else:
-                current += char
+                current += ch
         if current.strip():
             operands.append(current.strip())
-    else:
-        operands = []
 
     try:
-        # ============================================================================
-        # System Instructions
-        # ============================================================================
         if mnemonic == "ECALL":
-            # ECALL - no operands
-            egg = f"(set (mem {address}) (Instruction (ECALL)))"
+            return DecodedInstr(address, "ECALL")
+        if mnemonic in ("FENCE", "FENCE.I"):
+            return DecodedInstr(address, "FENCE")
 
-        elif mnemonic == "EBREAK":
-            # EBREAK - no operands
-            egg = f"(set (mem {address}) (Instruction (EBREAK)))"
+        if mnemonic in ("ADDI", "SLTI", "SLTIU", "XORI", "ORI", "ANDI", "SLLI", "SRLI", "SRAI"):
+            return DecodedInstr(
+                address, mnemonic,
+                rd=parse_register(operands[0]),
+                rs1=parse_register(operands[1]),
+                imm=parse_immediate(operands[2]),
+            )
 
-        # ============================================================================
-        # Integer Register-Immediate Instructions
-        # ============================================================================
-        elif mnemonic == "ADDI":
-            # ADDI rd, rs1, imm
-            if len(operands) != 3:
-                raise ValueError(f"ADDI expects 3 operands, got {len(operands)}")
-            rd = parse_register(operands[0])
-            rs1 = parse_register(operands[1])
-            imm = parse_immediate(operands[2])
-            egg = f"(set (mem {address}) (Instruction (ADDI {rd} {rs1} {imm})))"
+        if mnemonic in ("ADD", "SUB", "SLL", "SLT", "SLTU", "XOR", "SRL", "SRA", "OR", "AND"):
+            return DecodedInstr(
+                address, mnemonic,
+                rd=parse_register(operands[0]),
+                rs1=parse_register(operands[1]),
+                rs2=parse_register(operands[2]),
+            )
 
-        elif mnemonic == "SLTI":
-            # SLTI rd, rs1, imm
-            if len(operands) != 3:
-                raise ValueError(f"SLTI expects 3 operands, got {len(operands)}")
-            rd = parse_register(operands[0])
-            rs1 = parse_register(operands[1])
-            imm = parse_immediate(operands[2])
-            egg = f"(set (mem {address}) (Instruction (SLTI {rd} {rs1} {imm})))"
+        if mnemonic in ("LUI", "AUIPC"):
+            return DecodedInstr(
+                address, mnemonic,
+                rd=parse_register(operands[0]),
+                imm=parse_immediate(operands[1]),
+            )
 
-        elif mnemonic == "SLTIU":
-            # SLTIU rd, rs1, imm
-            if len(operands) != 3:
-                raise ValueError(f"SLTIU expects 3 operands, got {len(operands)}")
-            rd = parse_register(operands[0])
-            rs1 = parse_register(operands[1])
-            imm = parse_immediate(operands[2])
-            egg = f"(set (mem {address}) (Instruction (SLTIU {rd} {rs1} {imm})))"
+        if mnemonic in ("LW", "LH", "LHU", "LB", "LBU"):
+            off, rs1 = parse_mem_operand(operands[1])
+            return DecodedInstr(address, mnemonic, rd=parse_register(operands[0]), rs1=rs1, imm=off)
 
-        elif mnemonic == "XORI":
-            # XORI rd, rs1, imm
-            if len(operands) != 3:
-                raise ValueError(f"XORI expects 3 operands, got {len(operands)}")
-            rd = parse_register(operands[0])
-            rs1 = parse_register(operands[1])
-            imm = parse_immediate(operands[2])
-            egg = f"(set (mem {address}) (Instruction (XORI {rd} {rs1} {imm})))"
+        if mnemonic in ("SW", "SH", "SB"):
+            off, rs1 = parse_mem_operand(operands[1])
+            return DecodedInstr(address, mnemonic, rs1=rs1, rs2=parse_register(operands[0]), imm=off)
 
-        elif mnemonic == "ORI":
-            # ORI rd, rs1, imm
-            if len(operands) != 3:
-                raise ValueError(f"ORI expects 3 operands, got {len(operands)}")
-            rd = parse_register(operands[0])
-            rs1 = parse_register(operands[1])
-            imm = parse_immediate(operands[2])
-            egg = f"(set (mem {address}) (Instruction (ORI {rd} {rs1} {imm})))"
+        if mnemonic in ("BEQ", "BNE", "BLT", "BGE", "BLTU", "BGEU"):
+            target = parse_immediate(operands[2], force_hex=True)
+            return DecodedInstr(
+                address, mnemonic,
+                rs1=parse_register(operands[0]),
+                rs2=parse_register(operands[1]),
+                imm=target - address,
+            )
 
-        elif mnemonic == "ANDI":
-            # ANDI rd, rs1, imm
-            if len(operands) != 3:
-                raise ValueError(f"ANDI expects 3 operands, got {len(operands)}")
-            rd = parse_register(operands[0])
-            rs1 = parse_register(operands[1])
-            imm = parse_immediate(operands[2])
-            egg = f"(set (mem {address}) (Instruction (ANDI {rd} {rs1} {imm})))"
-
-        elif mnemonic == "SLLI":
-            # SLLI rd, rs1, shamt
-            if len(operands) != 3:
-                raise ValueError(f"SLLI expects 3 operands, got {len(operands)}")
-            rd = parse_register(operands[0])
-            rs1 = parse_register(operands[1])
-            shamt = parse_immediate(operands[2])
-            egg = f"(set (mem {address}) (Instruction (SLLI {rd} {rs1} {shamt})))"
-
-        elif mnemonic == "SRLI":
-            # SRLI rd, rs1, shamt
-            if len(operands) != 3:
-                raise ValueError(f"SRLI expects 3 operands, got {len(operands)}")
-            rd = parse_register(operands[0])
-            rs1 = parse_register(operands[1])
-            shamt = parse_immediate(operands[2])
-            egg = f"(set (mem {address}) (Instruction (SRLI {rd} {rs1} {shamt})))"
-
-        elif mnemonic == "SRAI":
-            # SRAI rd, rs1, shamt
-            if len(operands) != 3:
-                raise ValueError(f"SRAI expects 3 operands, got {len(operands)}")
-            rd = parse_register(operands[0])
-            rs1 = parse_register(operands[1])
-            shamt = parse_immediate(operands[2])
-            egg = f"(set (mem {address}) (Instruction (SRAI {rd} {rs1} {shamt})))"
-
-        # ============================================================================
-        # Integer Register-Register Instructions
-        # ============================================================================
-        elif mnemonic == "ADD":
-            # ADD rd, rs1, rs2
-            if len(operands) != 3:
-                raise ValueError(f"ADD expects 3 operands, got {len(operands)}")
-            rd = parse_register(operands[0])
-            rs1 = parse_register(operands[1])
-            rs2 = parse_register(operands[2])
-            egg = f"(set (mem {address}) (Instruction (ADD {rd} {rs1} {rs2})))"
-
-        elif mnemonic == "SUB":
-            # SUB rd, rs1, rs2
-            if len(operands) != 3:
-                raise ValueError(f"SUB expects 3 operands, got {len(operands)}")
-            rd = parse_register(operands[0])
-            rs1 = parse_register(operands[1])
-            rs2 = parse_register(operands[2])
-            egg = f"(set (mem {address}) (Instruction (SUB {rd} {rs1} {rs2})))"
-
-        elif mnemonic == "SLL":
-            # SLL rd, rs1, rs2
-            if len(operands) != 3:
-                raise ValueError(f"SLL expects 3 operands, got {len(operands)}")
-            rd = parse_register(operands[0])
-            rs1 = parse_register(operands[1])
-            rs2 = parse_register(operands[2])
-            egg = f"(set (mem {address}) (Instruction (SLL {rd} {rs1} {rs2})))"
-
-        elif mnemonic == "SLT":
-            # SLT rd, rs1, rs2
-            if len(operands) != 3:
-                raise ValueError(f"SLT expects 3 operands, got {len(operands)}")
-            rd = parse_register(operands[0])
-            rs1 = parse_register(operands[1])
-            rs2 = parse_register(operands[2])
-            egg = f"(set (mem {address}) (Instruction (SLT {rd} {rs1} {rs2})))"
-
-        elif mnemonic == "SLTU":
-            # SLTU rd, rs1, rs2
-            if len(operands) != 3:
-                raise ValueError(f"SLTU expects 3 operands, got {len(operands)}")
-            rd = parse_register(operands[0])
-            rs1 = parse_register(operands[1])
-            rs2 = parse_register(operands[2])
-            egg = f"(set (mem {address}) (Instruction (SLTU {rd} {rs1} {rs2})))"
-
-        elif mnemonic == "XOR":
-            # XOR rd, rs1, rs2
-            if len(operands) != 3:
-                raise ValueError(f"XOR expects 3 operands, got {len(operands)}")
-            rd = parse_register(operands[0])
-            rs1 = parse_register(operands[1])
-            rs2 = parse_register(operands[2])
-            egg = f"(set (mem {address}) (Instruction (XOR {rd} {rs1} {rs2})))"
-
-        elif mnemonic == "SRL":
-            # SRL rd, rs1, rs2
-            if len(operands) != 3:
-                raise ValueError(f"SRL expects 3 operands, got {len(operands)}")
-            rd = parse_register(operands[0])
-            rs1 = parse_register(operands[1])
-            rs2 = parse_register(operands[2])
-            egg = f"(set (mem {address}) (Instruction (SRL {rd} {rs1} {rs2})))"
-
-        elif mnemonic == "SRA":
-            # SRA rd, rs1, rs2
-            if len(operands) != 3:
-                raise ValueError(f"SRA expects 3 operands, got {len(operands)}")
-            rd = parse_register(operands[0])
-            rs1 = parse_register(operands[1])
-            rs2 = parse_register(operands[2])
-            egg = f"(set (mem {address}) (Instruction (SRA {rd} {rs1} {rs2})))"
-
-        elif mnemonic == "OR":
-            # OR rd, rs1, rs2
-            if len(operands) != 3:
-                raise ValueError(f"OR expects 3 operands, got {len(operands)}")
-            rd = parse_register(operands[0])
-            rs1 = parse_register(operands[1])
-            rs2 = parse_register(operands[2])
-            egg = f"(set (mem {address}) (Instruction (OR {rd} {rs1} {rs2})))"
-
-        elif mnemonic == "AND":
-            # AND rd, rs1, rs2
-            if len(operands) != 3:
-                raise ValueError(f"AND expects 3 operands, got {len(operands)}")
-            rd = parse_register(operands[0])
-            rs1 = parse_register(operands[1])
-            rs2 = parse_register(operands[2])
-            egg = f"(set (mem {address}) (Instruction (AND {rd} {rs1} {rs2})))"
-
-        # ============================================================================
-        # Upper Immediate Instructions
-        # ============================================================================
-        elif mnemonic == "LUI":
-            # LUI rd, imm
-            if len(operands) != 2:
-                raise ValueError(f"LUI expects 2 operands, got {len(operands)}")
-            rd = parse_register(operands[0])
-            imm = parse_immediate(operands[1])
-            egg = f"(set (mem {address}) (Instruction (LUI {rd} {imm})))"
-
-        elif mnemonic == "AUIPC":
-            # AUIPC rd, imm
-            if len(operands) != 2:
-                raise ValueError(f"AUIPC expects 2 operands, got {len(operands)}")
-            rd = parse_register(operands[0])
-            imm = parse_immediate(operands[1])
-            egg = f"(set (mem {address}) (Instruction (AUIPC {rd} {imm})))"
-
-        # ============================================================================
-        # Load Instructions
-        # ============================================================================
-        elif mnemonic == "LW":
-            # LW rd, offset(rs1)
-            if len(operands) != 2:
-                raise ValueError(f"LW expects 2 operands, got {len(operands)}")
-            rd = parse_register(operands[0])
-            offset_rs1 = operands[1]
-            offset_match = re.match(r"(-?\w+)\((\w+)\)", offset_rs1)
-            if offset_match:
-                offset = parse_immediate(offset_match.group(1))
-                rs1 = parse_register(offset_match.group(2))
-                egg = f"(set (mem {address}) (Instruction (LW {rd} {rs1} {offset})))"
-            else:
-                raise ValueError(f"Invalid LW operands: {operands}")
-
-        elif mnemonic == "LH":
-            # LH rd, offset(rs1)
-            if len(operands) != 2:
-                raise ValueError(f"LH expects 2 operands, got {len(operands)}")
-            rd = parse_register(operands[0])
-            offset_rs1 = operands[1]
-            offset_match = re.match(r"(-?\w+)\((\w+)\)", offset_rs1)
-            if offset_match:
-                offset = parse_immediate(offset_match.group(1))
-                rs1 = parse_register(offset_match.group(2))
-                egg = f"(set (mem {address}) (Instruction (LH {rd} {rs1} {offset})))"
-            else:
-                raise ValueError(f"Invalid LH operands: {operands}")
-
-        elif mnemonic == "LHU":
-            # LHU rd, offset(rs1)
-            if len(operands) != 2:
-                raise ValueError(f"LHU expects 2 operands, got {len(operands)}")
-            rd = parse_register(operands[0])
-            offset_rs1 = operands[1]
-            offset_match = re.match(r"(-?\w+)\((\w+)\)", offset_rs1)
-            if offset_match:
-                offset = parse_immediate(offset_match.group(1))
-                rs1 = parse_register(offset_match.group(2))
-                egg = f"(set (mem {address}) (Instruction (LHU {rd} {rs1} {offset})))"
-            else:
-                raise ValueError(f"Invalid LHU operands: {operands}")
-
-        elif mnemonic == "LB":
-            # LB rd, offset(rs1)
-            if len(operands) != 2:
-                raise ValueError(f"LB expects 2 operands, got {len(operands)}")
-            rd = parse_register(operands[0])
-            offset_rs1 = operands[1]
-            offset_match = re.match(r"(-?\w+)\((\w+)\)", offset_rs1)
-            if offset_match:
-                offset = parse_immediate(offset_match.group(1))
-                rs1 = parse_register(offset_match.group(2))
-                egg = f"(set (mem {address}) (Instruction (LB {rd} {rs1} {offset})))"
-            else:
-                raise ValueError(f"Invalid LB operands: {operands}")
-
-        elif mnemonic == "LBU":
-            # LBU rd, offset(rs1)
-            if len(operands) != 2:
-                raise ValueError(f"LBU expects 2 operands, got {len(operands)}")
-            rd = parse_register(operands[0])
-            offset_rs1 = operands[1]
-            offset_match = re.match(r"(-?\w+)\((\w+)\)", offset_rs1)
-            if offset_match:
-                offset = parse_immediate(offset_match.group(1))
-                rs1 = parse_register(offset_match.group(2))
-                egg = f"(set (mem {address}) (Instruction (LBU {rd} {rs1} {offset})))"
-            else:
-                raise ValueError(f"Invalid LBU operands: {operands}")
-
-        # ============================================================================
-        # Store Instructions
-        # ============================================================================
-        elif mnemonic == "SW":
-            # SW rs2, offset(rs1)
-            if len(operands) != 2:
-                raise ValueError(f"SW expects 2 operands, got {len(operands)}")
-            rs2 = parse_register(operands[0])
-            offset_rs1 = operands[1]
-            offset_match = re.match(r"(-?\w+)\((\w+)\)", offset_rs1)
-            if offset_match:
-                offset = parse_immediate(offset_match.group(1))
-                rs1 = parse_register(offset_match.group(2))
-                egg = f"(set (mem {address}) (Instruction (SW {rs2} {rs1} {offset})))"
-            else:
-                raise ValueError(f"Invalid SW operands: {operands}")
-
-        elif mnemonic == "SH":
-            # SH rs2, offset(rs1)
-            if len(operands) != 2:
-                raise ValueError(f"SH expects 2 operands, got {len(operands)}")
-            rs2 = parse_register(operands[0])
-            offset_rs1 = operands[1]
-            offset_match = re.match(r"(-?\w+)\((\w+)\)", offset_rs1)
-            if offset_match:
-                offset = parse_immediate(offset_match.group(1))
-                rs1 = parse_register(offset_match.group(2))
-                egg = f"(set (mem {address}) (Instruction (SH {rs2} {rs1} {offset})))"
-            else:
-                raise ValueError(f"Invalid SH operands: {operands}")
-
-        elif mnemonic == "SB":
-            # SB rs2, offset(rs1)
-            if len(operands) != 2:
-                raise ValueError(f"SB expects 2 operands, got {len(operands)}")
-            rs2 = parse_register(operands[0])
-            offset_rs1 = operands[1]
-            offset_match = re.match(r"(-?\w+)\((\w+)\)", offset_rs1)
-            if offset_match:
-                offset = parse_immediate(offset_match.group(1))
-                rs1 = parse_register(offset_match.group(2))
-                egg = f"(set (mem {address}) (Instruction (SB {rs2} {rs1} {offset})))"
-            else:
-                raise ValueError(f"Invalid SB operands: {operands}")
-
-        # ============================================================================
-        # Branch Instructions
-        # ============================================================================
-        elif mnemonic == "BEQ":
-            # BEQ rs1, rs2, offset
-            if len(operands) != 3:
-                raise ValueError(f"BEQ expects 3 operands, got {len(operands)}")
-            rs1 = parse_register(operands[0])
-            rs2 = parse_register(operands[1])
-            target_addr = parse_immediate(operands[2])
-            offset = target_addr - address
-            egg = f"(set (mem {address}) (Instruction (BEQ {rs1} {rs2} {offset})))"
-
-        elif mnemonic == "BNE":
-            # BNE rs1, rs2, offset
-            if len(operands) != 3:
-                raise ValueError(f"BNE expects 3 operands, got {len(operands)}")
-            rs1 = parse_register(operands[0])
-            rs2 = parse_register(operands[1])
-            target_addr = parse_immediate(operands[2])
-            offset = target_addr - address
-            egg = f"(set (mem {address}) (Instruction (BNE {rs1} {rs2} {offset})))"
-
-        elif mnemonic == "BLT":
-            # BLT rs1, rs2, offset
-            if len(operands) != 3:
-                raise ValueError(f"BLT expects 3 operands, got {len(operands)}")
-            rs1 = parse_register(operands[0])
-            rs2 = parse_register(operands[1])
-            target_addr = parse_immediate(operands[2])
-            offset = target_addr - address
-            egg = f"(set (mem {address}) (Instruction (BLT {rs1} {rs2} {offset})))"
-
-        elif mnemonic == "BGE":
-            # BGE rs1, rs2, offset
-            if len(operands) != 3:
-                raise ValueError(f"BGE expects 3 operands, got {len(operands)}")
-            rs1 = parse_register(operands[0])
-            rs2 = parse_register(operands[1])
-            target_addr = parse_immediate(operands[2])
-            offset = target_addr - address
-            egg = f"(set (mem {address}) (Instruction (BGE {rs1} {rs2} {offset})))"
-
-        elif mnemonic == "BLTU":
-            # BLTU rs1, rs2, offset
-            if len(operands) != 3:
-                raise ValueError(f"BLTU expects 3 operands, got {len(operands)}")
-            rs1 = parse_register(operands[0])
-            rs2 = parse_register(operands[1])
-            target_addr = parse_immediate(operands[2])
-            offset = target_addr - address
-            egg = f"(set (mem {address}) (Instruction (BLTU {rs1} {rs2} {offset})))"
-
-        elif mnemonic == "BGEU":
-            # BGEU rs1, rs2, offset
-            if len(operands) != 3:
-                raise ValueError(f"BGEU expects 3 operands, got {len(operands)}")
-            rs1 = parse_register(operands[0])
-            rs2 = parse_register(operands[1])
-            target_addr = parse_immediate(operands[2])
-            offset = target_addr - address
-            egg = f"(set (mem {address}) (Instruction (BGEU {rs1} {rs2} {offset})))"
-
-        # ============================================================================
-        # Jump Instructions
-        # ============================================================================
-        elif mnemonic == "JAL":
-            # JAL rd, offset  or JAL offset (pseudo for JAL ra, offset)
-            # NOTE: When only 1 operand, JAL uses ra (x1) as destination, NOT x0
-            # J (jump) is the pseudo that uses x0
+        if mnemonic == "JAL":
             if len(operands) == 1:
-                target_addr = parse_immediate(operands[0])
-                offset = target_addr - address
-                egg = (
-                    f"(set (mem {address}) (Instruction (JAL 1 {offset})))"  # rd=1 (ra)
-                )
-            elif len(operands) == 2:
-                rd = parse_register(operands[0])
-                target_addr = parse_immediate(operands[1])
-                offset = target_addr - address
-                egg = f"(set (mem {address}) (Instruction (JAL {rd} {offset})))"
-            else:
-                raise ValueError(f"JAL expects 1 or 2 operands, got {len(operands)}")
+                target = parse_immediate(operands[0], force_hex=True)
+                return DecodedInstr(address, "JAL", rd=1, imm=target - address)
+            target = parse_immediate(operands[1], force_hex=True)
+            return DecodedInstr(address, "JAL", rd=parse_register(operands[0]), imm=target - address)
 
-        elif mnemonic == "JALR":
-            # JALR rd, offset(rs1)  or  JALR rs1 (pseudo for JALR ra, 0(rs1))
-            # NOTE: When only 1 operand, JALR uses ra (x1) as destination
-            # JR (jump register) is the pseudo that uses x0
+        if mnemonic == "JALR":
             if len(operands) == 1:
-                rs1 = parse_register(operands[0])
-                egg = (
-                    f"(set (mem {address}) (Instruction (JALR 1 {rs1} 0)))"  # rd=1 (ra)
-                )
-            elif len(operands) == 2:
-                # JALR rd, offset(rs1)
-                rd = parse_register(operands[0])
-                offset_rs1 = operands[1]
-                offset_match = re.match(r"(-?\w+)\((\w+)\)", offset_rs1)
-                if offset_match:
-                    offset = parse_immediate(offset_match.group(1))
-                    rs1 = parse_register(offset_match.group(2))
-                    egg = f"(set (mem {address}) (Instruction (JALR {rd} {rs1} {offset})))"
-                else:
-                    raise ValueError(f"Invalid JALR operands: {operands}")
-            elif len(operands) == 3:
-                rd = parse_register(operands[0])
-                rs1 = parse_register(operands[1])
-                offset = parse_immediate(operands[2])
-                egg = f"(set (mem {address}) (Instruction (JALR {rd} {rs1} {offset})))"
-            else:
-                raise ValueError(f"JALR expects 1-3 operands, got {len(operands)}")
+                return DecodedInstr(address, "JALR", rd=1, rs1=parse_register(operands[0]), imm=0)
+            if len(operands) == 2:
+                off, rs1 = parse_mem_operand(operands[1])
+                return DecodedInstr(address, "JALR", rd=parse_register(operands[0]), rs1=rs1, imm=off)
+            return DecodedInstr(
+                address, "JALR",
+                rd=parse_register(operands[0]),
+                rs1=parse_register(operands[1]),
+                imm=parse_immediate(operands[2]),
+            )
 
-        # ============================================================================
-        # Pseudo Instructions
-        # ============================================================================
-        elif mnemonic == "J":
-            # J offset (pseudo for JAL x0, offset)
-            if len(operands) != 1:
-                raise ValueError(f"J expects 1 operand, got {len(operands)}")
-            target_addr = parse_immediate(operands[0])
-            offset = target_addr - address
-            egg = f"(set (mem {address}) (Instruction (JAL 0 {offset})))"
+        # Pseudoinstructions
+        if mnemonic == "J":
+            target = parse_immediate(operands[0], force_hex=True)
+            return DecodedInstr(address, "JAL", rd=0, imm=target - address)
+        if mnemonic == "JR":
+            return DecodedInstr(address, "JALR", rd=0, rs1=parse_register(operands[0]), imm=0)
+        if mnemonic == "RET":
+            return DecodedInstr(address, "JALR", rd=0, rs1=1, imm=0)
+        if mnemonic == "NOP":
+            return DecodedInstr(address, "ADDI", rd=0, rs1=0, imm=0)
+        if mnemonic == "LI":
+            return DecodedInstr(address, "ADDI", rd=parse_register(operands[0]), rs1=0, imm=parse_immediate(operands[1]))
+        if mnemonic == "MV":
+            return DecodedInstr(address, "ADDI", rd=parse_register(operands[0]), rs1=parse_register(operands[1]), imm=0)
+        if mnemonic == "NEG":
+            return DecodedInstr(address, "SUB", rd=parse_register(operands[0]), rs1=0, rs2=parse_register(operands[1]))
+        if mnemonic == "NOT":
+            return DecodedInstr(address, "XORI", rd=parse_register(operands[0]), rs1=parse_register(operands[1]), imm=-1)
+        if mnemonic == "SEQZ":
+            return DecodedInstr(address, "SLTIU", rd=parse_register(operands[0]), rs1=parse_register(operands[1]), imm=1)
+        if mnemonic == "SNEZ":
+            return DecodedInstr(address, "SLTU", rd=parse_register(operands[0]), rs1=0, rs2=parse_register(operands[1]))
+        if mnemonic == "SLTZ":
+            return DecodedInstr(address, "SLT", rd=parse_register(operands[0]), rs1=parse_register(operands[1]), rs2=0)
+        if mnemonic == "SGTZ":
+            return DecodedInstr(address, "SLT", rd=parse_register(operands[0]), rs1=0, rs2=parse_register(operands[1]))
+        if mnemonic == "ZEXT.B":
+            return DecodedInstr(address, "ANDI", rd=parse_register(operands[0]), rs1=parse_register(operands[1]), imm=255)
+        if mnemonic == "BEQZ":
+            target = parse_immediate(operands[1], force_hex=True)
+            return DecodedInstr(address, "BEQ", rs1=parse_register(operands[0]), rs2=0, imm=target - address)
+        if mnemonic == "BNEZ":
+            target = parse_immediate(operands[1], force_hex=True)
+            return DecodedInstr(address, "BNE", rs1=parse_register(operands[0]), rs2=0, imm=target - address)
+        if mnemonic == "BLEZ":
+            target = parse_immediate(operands[1], force_hex=True)
+            return DecodedInstr(address, "BGE", rs1=0, rs2=parse_register(operands[0]), imm=target - address)
+        if mnemonic == "BGEZ":
+            target = parse_immediate(operands[1], force_hex=True)
+            return DecodedInstr(address, "BGE", rs1=parse_register(operands[0]), rs2=0, imm=target - address)
+        if mnemonic == "BLTZ":
+            target = parse_immediate(operands[1], force_hex=True)
+            return DecodedInstr(address, "BLT", rs1=parse_register(operands[0]), rs2=0, imm=target - address)
+        if mnemonic == "BGTZ":
+            target = parse_immediate(operands[1], force_hex=True)
+            return DecodedInstr(address, "BLT", rs1=0, rs2=parse_register(operands[0]), imm=target - address)
 
-        elif mnemonic == "JR":
-            # JR rs1 (pseudo for JALR x0, rs1, 0)
-            if len(operands) != 1:
-                raise ValueError(f"JR expects 1 operand, got {len(operands)}")
-            rs1 = parse_register(operands[0])
-            egg = f"(set (mem {address}) (Instruction (JALR 0 {rs1} 0)))"
-
-        elif mnemonic == "LI":
-            # LI rd, imm (pseudo for ADDI rd, x0, imm)
-            if len(operands) != 2:
-                raise ValueError(f"LI expects 2 operands, got {len(operands)}")
-            rd = parse_register(operands[0])
-            imm = parse_immediate(operands[1])
-            egg = f"(set (mem {address}) (Instruction (ADDI {rd} 0 {imm})))"
-
-        elif mnemonic == "MV":
-            # MV rd, rs1 (pseudo for ADDI rd, rs1, 0)
-            if len(operands) != 2:
-                raise ValueError(f"MV expects 2 operands, got {len(operands)}")
-            rd = parse_register(operands[0])
-            rs1 = parse_register(operands[1])
-            egg = f"(set (mem {address}) (Instruction (ADDI {rd} {rs1} 0)))"
-
-        elif mnemonic == "RET":
-            # RET (pseudo for JALR x0, x1, 0)
-            egg = f"(set (mem {address}) (Instruction (JALR 0 1 0)))"
-
-        elif mnemonic == "NOP":
-            # NOP (pseudo for ADDI x0, x0, 0)
-            egg = f"(set (mem {address}) (Instruction (ADDI 0 0 0)))"
-
-        elif mnemonic == "NEG":
-            # NEG rd, rs1 (pseudo for SUB rd, x0, rs1)
-            if len(operands) != 2:
-                raise ValueError(f"NEG expects 2 operands, got {len(operands)}")
-            rd = parse_register(operands[0])
-            rs1 = parse_register(operands[1])
-            egg = f"(set (mem {address}) (Instruction (SUB {rd} 0 {rs1})))"
-
-        elif mnemonic == "NOT":
-            # NOT rd, rs1 (pseudo for XORI rd, rs1, -1)
-            if len(operands) != 2:
-                raise ValueError(f"NOT expects 2 operands, got {len(operands)}")
-            rd = parse_register(operands[0])
-            rs1 = parse_register(operands[1])
-            egg = f"(set (mem {address}) (Instruction (XORI {rd} {rs1} -1)))"
-
-        elif mnemonic == "SEQZ":
-            # SEQZ rd, rs1 (pseudo for SLTIU rd, rs1, 1)
-            if len(operands) != 2:
-                raise ValueError(f"SEQZ expects 2 operands, got {len(operands)}")
-            rd = parse_register(operands[0])
-            rs1 = parse_register(operands[1])
-            egg = f"(set (mem {address}) (Instruction (SLTIU {rd} {rs1} 1)))"
-
-        elif mnemonic == "SNEZ":
-            # SNEZ rd, rs1 (pseudo for SLTU rd, x0, rs1)
-            if len(operands) != 2:
-                raise ValueError(f"SNEZ expects 2 operands, got {len(operands)}")
-            rd = parse_register(operands[0])
-            rs1 = parse_register(operands[1])
-            egg = f"(set (mem {address}) (Instruction (SLTU {rd} 0 {rs1})))"
-
-        elif mnemonic == "SLTZ":
-            # SLTZ rd, rs1 (pseudo for SLT rd, rs1, x0)
-            if len(operands) != 2:
-                raise ValueError(f"SLTZ expects 2 operands, got {len(operands)}")
-            rd = parse_register(operands[0])
-            rs1 = parse_register(operands[1])
-            egg = f"(set (mem {address}) (Instruction (SLT {rd} {rs1} 0)))"
-
-        elif mnemonic == "SGTZ":
-            # SGTZ rd, rs1 (pseudo for SLT rd, x0, rs1)
-            if len(operands) != 2:
-                raise ValueError(f"SGTZ expects 2 operands, got {len(operands)}")
-            rd = parse_register(operands[0])
-            rs1 = parse_register(operands[1])
-            egg = f"(set (mem {address}) (Instruction (SLT {rd} 0 {rs1})))"
-
-        # Branch pseudos
-        elif mnemonic == "BEQZ":
-            # BEQZ rs1, offset (pseudo for BEQ rs1, x0, offset)
-            if len(operands) != 2:
-                raise ValueError(f"BEQZ expects 2 operands, got {len(operands)}")
-            rs1 = parse_register(operands[0])
-            target_addr = parse_immediate(operands[1])
-            offset = target_addr - address
-            egg = f"(set (mem {address}) (Instruction (BEQ {rs1} 0 {offset})))"
-
-        elif mnemonic == "BNEZ":
-            # BNEZ rs1, offset (pseudo for BNE rs1, x0, offset)
-            if len(operands) != 2:
-                raise ValueError(f"BNEZ expects 2 operands, got {len(operands)}")
-            rs1 = parse_register(operands[0])
-            target_addr = parse_immediate(operands[1])
-            offset = target_addr - address
-            egg = f"(set (mem {address}) (Instruction (BNE {rs1} 0 {offset})))"
-
-        elif mnemonic == "BLEZ":
-            # BLEZ rs1, offset (pseudo for BGE x0, rs1, offset)
-            if len(operands) != 2:
-                raise ValueError(f"BLEZ expects 2 operands, got {len(operands)}")
-            rs1 = parse_register(operands[0])
-            target_addr = parse_immediate(operands[1])
-            offset = target_addr - address
-            egg = f"(set (mem {address}) (Instruction (BGE 0 {rs1} {offset})))"
-
-        elif mnemonic == "BGEZ":
-            # BGEZ rs1, offset (pseudo for BGE rs1, x0, offset)
-            if len(operands) != 2:
-                raise ValueError(f"BGEZ expects 2 operands, got {len(operands)}")
-            rs1 = parse_register(operands[0])
-            target_addr = parse_immediate(operands[1])
-            offset = target_addr - address
-            egg = f"(set (mem {address}) (Instruction (BGE {rs1} 0 {offset})))"
-
-        elif mnemonic == "BLTZ":
-            # BLTZ rs1, offset (pseudo for BLT rs1, x0, offset)
-            if len(operands) != 2:
-                raise ValueError(f"BLTZ expects 2 operands, got {len(operands)}")
-            rs1 = parse_register(operands[0])
-            target_addr = parse_immediate(operands[1])
-            offset = target_addr - address
-            egg = f"(set (mem {address}) (Instruction (BLT {rs1} 0 {offset})))"
-
-        elif mnemonic == "BGTZ":
-            # BGTZ rs1, offset (pseudo for BLT x0, rs1, offset)
-            if len(operands) != 2:
-                raise ValueError(f"BGTZ expects 2 operands, got {len(operands)}")
-            rs1 = parse_register(operands[0])
-            target_addr = parse_immediate(operands[1])
-            offset = target_addr - address
-            egg = f"(set (mem {address}) (Instruction (BLT 0 {rs1} {offset})))"
-
-        # ============================================================================
-        # Fence Instructions (NOPs for now)
-        # ============================================================================
-        elif mnemonic == "FENCE":
-            # FENCE pred, succ - just treat as NOP
-            egg = f"(set (mem {address}) (Instruction (FENCE 0 0)))"
-
-        elif mnemonic == "FENCE.I":
-            # FENCE.I - just treat as NOP
-            egg = f"(set (mem {address}) (Instruction (FENCE_I)))"
-
-        # ============================================================================
-        # Zext pseudo (commonly used)
-        # ============================================================================
-        elif mnemonic == "ZEXT.B":
-            # ZEXT.B rd, rs1 (pseudo for ANDI rd, rs1, 255)
-            if len(operands) != 2:
-                raise ValueError(f"ZEXT.B expects 2 operands, got {len(operands)}")
-            rd = parse_register(operands[0])
-            rs1 = parse_register(operands[1])
-            egg = f"(set (mem {address}) (Instruction (ANDI {rd} {rs1} 255)))"
-
-        else:
-            # Unknown instruction, skip
-            return None
-
-        return (address, egg)
-
+        return None
     except (ValueError, IndexError) as e:
-        print(f"Error parsing line '{line}': {e}", file=sys.stderr)
+        print(f"Error parsing line '{line.strip()}': {e}", file=sys.stderr)
         return None
 
 
-def parse_asm_file(
-    filepath: str, max_lines: Optional[int] = None
-) -> List[Tuple[int, str]]:
-    """Parse the .asm file and return list of (address, egg_instruction)."""
-    instructions = []
-
+def parse_asm_file(filepath: str, code_end: Optional[int] = None) -> List[DecodedInstr]:
+    """
+    Parse RV32I instructions from objdump -d output.
+    Automatically stops before embedded `.rodata` string tables if `code_end`
+    is specified or when `.insn` data markers appear after valid code.
+    """
+    instructions: List[DecodedInstr] = []
     with open(filepath, "r") as f:
-        for line_num, line in enumerate(f):
-            if max_lines and line_num >= max_lines:
+        for line in f:
+            stripped = line.strip()
+            # Detect start of embedded .rodata data blob (objdump emits `.insn`)
+            if code_end is None and "\t.insn\t" in line:
                 break
-
-            result = parse_instruction(line)
-            if result:
-                instructions.append(result)
-
+            res = parse_instruction(stripped)
+            if res is not None:
+                if code_end is not None and res.addr >= code_end:
+                    break
+                instructions.append(res)
     return instructions
 
 
-def load_data_sections(elf_path: str) -> List[str]:
+def emit_entries_with_fusion(
+    instructions: List[DecodedInstr], enable_fusion: bool = True
+) -> Tuple[List[Tuple[int, int]], Dict[str, int]]:
     """
-    Extract data sections from ELF file and generate egglog memory initialization statements.
-    Uses objcopy to extract binary data from each section.
+    Return list of `(addr, packed_i64)` entries for the single `imem` table.
+    Unfused second instructions are always preserved at `addr + 4` for 100%
+    direct and indirect (`JALR`) jump target soundness.
     """
-    import os
-    import subprocess
-    import tempfile
-
-    # Section info: (section_name, start_address, size)
-    # From: objdump -h on the ELF file
-    # Note: .text is included because string literals are embedded in code section
-    sections_info = [
-        (".text", 0x80000000, 0x57FBC),  # Text section - includes string literals
-        (".srodata.cst4", 0x80057FBC, 8),
-        (".srodata", 0x80057FC4, 16),
-        (".srodata.cst8", 0x80057FD8, 32),
-        (".data", 0x80057FF8, 0xEABC),  # 60092 bytes
-    ]
-
-    # BSS section: 0x80066ab4, size 0x103b930 (17MB) - initialized to zero
-    bss_start = 0x80066AB4
-    bss_size = 0x103B930
-
-    output_lines = []
-    output_lines.append(
-        "; ============================================================================"
-    )
-    output_lines.append("; DATA SECTIONS (extracted from ELF)")
-    output_lines.append(
-        "; ============================================================================"
-    )
-
-    for section_name, base_addr, expected_size in sections_info:
-        try:
-            with tempfile.NamedTemporaryFile(delete=False, suffix=".bin") as tmp:
-                tmp_path = tmp.name
-
-            # Try different objcopy variants
-            for objcopy_cmd in [
-                "riscv64-unknown-elf-objcopy",
-                "riscv32-unknown-elf-objcopy",
-                "objcopy",
-            ]:
-                try:
-                    result = subprocess.run(
-                        [
-                            objcopy_cmd,
-                            "-O",
-                            "binary",
-                            "-j",
-                            section_name,
-                            elf_path,
-                            tmp_path,
-                        ],
-                        capture_output=True,
-                        text=True,
+    entries: List[Tuple[int, int]] = []
+    stats: Dict[str, int] = {
+        "li32": 0,
+        "lui-lw": 0,
+        "shadd": 0,
+        "mv-jal": 0,
+        "addi-bne": 0,
+        "addi-addi": 0,
+        "lw-lw": 0,
+        "sw-sw": 0,
+        "lw-addi": 0,
+        "addi-sw": 0,
+        "sw-addi": 0,
+    }
+    n = len(instructions)
+    i = 0
+    while i < n:
+        a = instructions[i]
+        fused = False
+        if enable_fusion and i + 1 < n:
+            b = instructions[i + 1]
+            if b.addr == a.addr + 4:
+                bw = b.packed()
+                # 1. LUI rd, hi + ADDI rd, rd, lo -> LI32
+                if a.mnemonic == "LUI" and b.mnemonic == "ADDI" and a.rd != 0 and b.rd == a.rd and b.rs1 == a.rd:
+                    val32 = ((a.imm << 12) + b.imm) & 0xFFFFFFFF
+                    entries.append((a.addr, pack_li32(a.rd, val32, TAG_LI32)))
+                    entries.append((b.addr, bw))
+                    stats["li32"] += 1
+                    fused = True
+                # 2. AUIPC rd, hi + ADDI rd, rd, lo -> LI32
+                elif a.mnemonic == "AUIPC" and b.mnemonic == "ADDI" and a.rd != 0 and b.rd == a.rd and b.rs1 == a.rd:
+                    val32 = (a.addr + (a.imm << 12) + b.imm) & 0xFFFFFFFF
+                    entries.append((a.addr, pack_li32(a.rd, val32, TAG_LI32)))
+                    entries.append((b.addr, bw))
+                    stats["li32"] += 1
+                    fused = True
+                # 3. LUI rd, hi + LW rd, lo(rd) -> LUI-LW
+                elif a.mnemonic == "LUI" and b.mnemonic == "LW" and a.rd != 0 and b.rd == a.rd and b.rs1 == a.rd:
+                    addr32 = ((a.imm << 12) + b.imm) & 0xFFFFFFFF
+                    entries.append((a.addr, pack_li32(a.rd, addr32, TAG_LUI_LW)))
+                    entries.append((b.addr, bw))
+                    stats["lui-lw"] += 1
+                    fused = True
+                # 4. SLLI rd, rs1, sh + ADD rd, rd, rs2 (or rs2, rd) -> SHADD
+                elif a.mnemonic == "SLLI" and b.mnemonic == "ADD" and a.rd != 0 and b.rd == a.rd:
+                    if b.rs1 == a.rd and b.rs2 != a.rd:
+                        entries.append((a.addr, pack_shadd(a.rd, a.rs1, b.rs2, a.imm)))
+                        entries.append((b.addr, bw))
+                        stats["shadd"] += 1
+                        fused = True
+                    elif b.rs2 == a.rd and b.rs1 != a.rd:
+                        entries.append((a.addr, pack_shadd(a.rd, a.rs1, b.rs1, a.imm)))
+                        entries.append((b.addr, bw))
+                        stats["shadd"] += 1
+                        fused = True
+                # 5. MV rd_mv, rs1_mv + JAL rd_jal, off (rd_mv != rd_jal, skip self-loop b.imm == -4) -> MV-JAL
+                elif (
+                    a.mnemonic == "ADDI" and a.imm == 0 and a.rd != 0
+                    and b.mnemonic == "JAL" and b.rd != a.rd and b.imm != -4
+                ):
+                    entries.append((a.addr, pack_mv_jal(a.rd, a.rs1, b.rd, b.imm)))
+                    entries.append((b.addr, bw))
+                    stats["mv-jal"] += 1
+                    fused = True
+                # 6. ADDI r, r, imm8 + BNE r, rs2, off (or BNE rs2, r, off) -> ADDI-BNE
+                #    Skip self-loop (b.imm == -4) so (pc) always changes value on taken branches.
+                elif (
+                    a.mnemonic == "ADDI" and a.rd != 0 and a.rs1 == a.rd
+                    and -128 <= a.imm <= 127 and b.mnemonic == "BNE" and b.imm != -4
+                ):
+                    if b.rs1 == a.rd and b.rs2 != a.rd:
+                        entries.append((a.addr, pack_addi_bne(a.rd, b.rs2, a.imm, b.imm)))
+                        entries.append((b.addr, bw))
+                        stats["addi-bne"] += 1
+                        fused = True
+                    elif b.rs2 == a.rd and b.rs1 != a.rd:
+                        entries.append((a.addr, pack_addi_bne(a.rd, b.rs1, a.imm, b.imm)))
+                        entries.append((b.addr, bw))
+                        stats["addi-bne"] += 1
+                        fused = True
+                # 7-12. General RV32I pair macros under tag 15 (12-bit signed immediates,
+                #       preserving unfused addr+4 for 100% indirect JALR soundness).
+                #       Avoid stealing `b` if `b` + next forms a hot `ADDI-BNE` loop latch.
+                elif -2048 <= a.imm <= 2047 and -2048 <= b.imm <= 2047 and not (
+                    i + 2 < n
+                    and b.mnemonic == "ADDI"
+                    and b.rd != 0
+                    and b.rs1 == b.rd
+                    and -128 <= b.imm <= 127
+                    and instructions[i + 2].addr == b.addr + 4
+                    and instructions[i + 2].mnemonic == "BNE"
+                    and instructions[i + 2].imm != -4
+                    and (
+                        (instructions[i + 2].rs1 == b.rd and instructions[i + 2].rs2 != b.rd)
+                        or (instructions[i + 2].rs2 == b.rd and instructions[i + 2].rs1 != b.rd)
                     )
-                    if result.returncode == 0:
+                ):
+                    if a.mnemonic == "ADDI" and b.mnemonic == "ADDI":
+                        entries.append((a.addr, pack_ext_pair(EXT_ADDI_ADDI, a.rd, a.rs1, b.rd, b.rs1, a.imm, b.imm)))
+                        entries.append((b.addr, bw))
+                        stats["addi-addi"] += 1
+                        fused = True
+                    elif a.mnemonic == "LW" and b.mnemonic == "LW":
+                        entries.append((a.addr, pack_ext_pair(EXT_LW_LW, a.rd, a.rs1, b.rd, b.rs1, a.imm, b.imm)))
+                        entries.append((b.addr, bw))
+                        stats["lw-lw"] += 1
+                        fused = True
+                    elif a.mnemonic == "SW" and b.mnemonic == "SW":
+                        entries.append((a.addr, pack_ext_pair(EXT_SW_SW, a.rs1, a.rs2, b.rs1, b.rs2, a.imm, b.imm)))
+                        entries.append((b.addr, bw))
+                        stats["sw-sw"] += 1
+                        fused = True
+                    elif a.mnemonic == "LW" and b.mnemonic == "ADDI":
+                        entries.append((a.addr, pack_ext_pair(EXT_LW_ADDI, a.rd, a.rs1, b.rd, b.rs1, a.imm, b.imm)))
+                        entries.append((b.addr, bw))
+                        stats["lw-addi"] += 1
+                        fused = True
+                    elif a.mnemonic == "ADDI" and b.mnemonic == "SW":
+                        entries.append((a.addr, pack_ext_pair(EXT_ADDI_SW, a.rd, a.rs1, b.rs1, b.rs2, a.imm, b.imm)))
+                        entries.append((b.addr, bw))
+                        stats["addi-sw"] += 1
+                        fused = True
+                    elif a.mnemonic == "SW" and b.mnemonic == "ADDI":
+                        entries.append((a.addr, pack_ext_pair(EXT_SW_ADDI, a.rs1, a.rs2, b.rd, b.rs1, a.imm, b.imm)))
+                        entries.append((b.addr, bw))
+                        stats["sw-addi"] += 1
+                        fused = True
+
+        if fused:
+            i += 2
+        else:
+            entries.append((a.addr, a.packed()))
+            i += 1
+    return entries, stats
+
+
+def extract_nonzero_words(segments: List[Tuple[int, bytes]]) -> List[Tuple[int, int]]:
+    """Return sorted list of `(aligned_addr, u32_word)` for all non-zero words."""
+    words: Dict[int, int] = {}
+    for base_addr, data in segments:
+        if len(data) % 4 != 0:
+            data = data + b"\x00" * (4 - (len(data) % 4))
+        for offset in range(0, len(data), 4):
+            word = struct.unpack_from("<I", data, offset)[0]
+            if word != 0:
+                words[base_addr + offset] = word
+    return sorted(words.items())
+
+
+def load_segments_from_elf(elf_path: str) -> List[Tuple[int, bytes]]:
+    sections_info = [
+        (".text", 0x80000000),
+        (".srodata.cst4", 0x80057FBC),
+        (".srodata", 0x80057FC4),
+        (".srodata.cst8", 0x80057FD8),
+        (".data", 0x80057FF8),
+    ]
+    segments: List[Tuple[int, bytes]] = []
+    for section_name, base_addr in sections_info:
+        with tempfile.NamedTemporaryFile(delete=False, suffix=".bin") as tmp:
+            tmp_path = tmp.name
+        try:
+            for objcopy_cmd in ("riscv64-unknown-elf-objcopy", "riscv32-unknown-elf-objcopy", "objcopy"):
+                try:
+                    res = subprocess.run(
+                        [objcopy_cmd, "-O", "binary", "-j", section_name, elf_path, tmp_path],
+                        capture_output=True, text=True,
+                    )
+                    if res.returncode == 0:
                         break
                 except FileNotFoundError:
                     continue
             else:
-                print(
-                    f"Warning: Could not extract section {section_name}",
-                    file=sys.stderr,
-                )
+                print(f"Warning: Could not extract section {section_name}", file=sys.stderr)
                 continue
-
             with open(tmp_path, "rb") as f:
                 data = f.read()
+            if data:
+                segments.append((base_addr, data))
+        finally:
+            if os.path.exists(tmp_path):
+                os.unlink(tmp_path)
+    return segments
 
-            os.unlink(tmp_path)
 
-            if len(data) == 0:
-                print(f"Warning: Section {section_name} is empty", file=sys.stderr)
-                continue
-
-            output_lines.append(
-                f"; Section {section_name} at 0x{base_addr:08x}, size {len(data)}"
-            )
-
-            # Write word by word (4 bytes at a time)
-            for offset in range(0, len(data), 4):
-                addr = base_addr + offset
-                chunk = data[offset : offset + 4]
-                # Pad if necessary
-                while len(chunk) < 4:
-                    chunk += b"\x00"
-                # Little endian word
-                word = int.from_bytes(chunk, "little")
-                # Convert to signed i64 for egglog
-                if word >= 0x80000000:
-                    word_signed = word - 0x100000000
-                else:
-                    word_signed = word
-                output_lines.append(f"(set (data {addr}) {word_signed})")
-
-        except Exception as e:
-            print(f"Error extracting section {section_name}: {e}", file=sys.stderr)
-
-    # Initialize BSS section to zero
-    # BSS is very large (17MB = 4M+ words), so we need to be strategic
-    # Only initialize a subset for now - the most commonly accessed areas
-    output_lines.append("")
-    output_lines.append(
-        "; ============================================================================"
-    )
-    output_lines.append("; BSS SECTION (initialized to zero)")
-    output_lines.append(
-        f"; Full BSS: 0x{bss_start:08x} - 0x{bss_start + bss_size:08x} ({bss_size} bytes)"
-    )
-    output_lines.append("; Initializing first portion for commonly accessed variables")
-    output_lines.append(
-        "; ============================================================================"
-    )
-
-    # Initialize full BSS section
-    # This is large (~4M entries) but necessary for correct execution
-    bss_init_size = bss_size
-    for offset in range(0, bss_init_size, 4):
-        addr = bss_start + offset
-        output_lines.append(f"(set (data {addr}) 0)")
-
-    print(
-        f"Generated {len([l for l in output_lines if l.startswith('(set')])} data/bss entries",
-        file=sys.stderr,
-    )
-    return output_lines
+def write_binary_image(
+    bin_path: str,
+    instr_entries: List[Tuple[int, int]],
+    data_words: List[Tuple[int, int]],
+) -> None:
+    """
+    Write compact binary `.degg` v2 snapshot for instant direct Rust loading:
+      Header: b"DEGG" + u32 version(2) + u32 num_instrs + u32 num_data_words
+      Instrs: repeated (i64 addr, i64 packed_val) for `imem`
+      Data:   repeated (i64 addr, i64 word_val) for `data`
+    """
+    with open(bin_path, "wb") as f:
+        f.write(struct.pack("<4sIII", b"DEGG", 2, len(instr_entries), len(data_words)))
+        for addr, val in instr_entries:
+            f.write(struct.pack("<qq", addr, val))
+        for addr, word in data_words:
+            f.write(struct.pack("<qq", addr, word))
 
 
 def main():
-    if len(sys.argv) < 3:
-        print("Usage: python parse_doom_asm.py <asm_file> <output_egg_file> [elf_file]")
-        sys.exit(1)
+    parser = argparse.ArgumentParser(description="Convert RV32I objdump .asm to 1-rule pure egglog")
+    parser.add_argument("asm_file", help="Input objdump .asm file")
+    parser.add_argument("output_file", help="Output .egg file")
+    parser.add_argument("elf_file", nargs="?", default=None, help="Optional ELF file for data sections")
+    parser.add_argument("--data-bin", default=None, help="Optional raw binary dump of initialized data")
+    parser.add_argument("--data-base", default="0x80000000", help="Base address for --data-bin")
+    parser.add_argument("--code-end", default=None, help="Optional exclusive end address of executable code")
+    parser.add_argument("--emit-bin", default=None, help="Optional binary .degg output for fast direct Rust load")
+    parser.add_argument("--no-fusion", action="store_true", help="Disable scripted RV32I macro-op fusion")
+    args = parser.parse_args()
 
-    asm_file = sys.argv[1]
-    output_file = sys.argv[2]
-    elf_file = sys.argv[3] if len(sys.argv) > 3 else None
+    code_end = int(args.code_end, 0) if args.code_end else None
+    instructions = parse_asm_file(args.asm_file, code_end=code_end)
+    instr_entries, fusion_stats = emit_entries_with_fusion(
+        instructions, enable_fusion=not args.no_fusion
+    )
 
-    # Parse instructions
-    instructions = parse_asm_file(asm_file)
+    segments: List[Tuple[int, bytes]] = []
+    if args.data_bin:
+        base_addr = int(args.data_base, 0)
+        with open(args.data_bin, "rb") as f:
+            segments.append((base_addr, f.read()))
+    elif args.elf_file:
+        segments = load_segments_from_elf(args.elf_file)
 
-    # Load data sections if ELF file provided
-    data_lines = []
-    if elf_file:
-        data_lines = load_data_sections(elf_file)
+    data_words = extract_nonzero_words(segments) if segments else []
 
-    # Write to output file
-    with open(output_file, "w") as f:
-        f.write("; DOOM RISC-V instructions in egglog format\n")
-        f.write("; Auto-generated from doomgeneric_riscv.asm\n")
+    with open(args.output_file, "w") as f:
+        f.write("; RV32I program in 1-rule pure-egglog format\n")
+        f.write(f"; Auto-generated from {os.path.basename(args.asm_file)}\n")
         f.write('(include "riscv.egg")\n\n')
+        f.write("; Instructions\n")
+        for addr, val in instr_entries:
+            f.write(f"(set (imem {addr}) {val})\n")
+        if data_words:
+            f.write(f"\n; Sparse non-zero initialized data ({len(data_words)} words; BSS defaults to 0)\n")
+            for addr, word in data_words:
+                f.write(f"(set (data {addr}) {word})\n")
 
-        # Add DOOM-specific ECALL handlers
-        f.write(
-            "; ============================================================================\n"
-        )
-        f.write("; DOOM-specific ECALL handlers\n")
-        f.write(
-            "; ============================================================================\n"
-        )
-        f.write("; Handle ECALL based on syscall number in register a7 (x17)\n")
-        f.write("; Syscall numbers:\n")
-        f.write(";   0 = DG_Init - Initialize display (NOP for now)\n")
-        f.write(";   1 = DG_DrawFrame - Draw the frame buffer\n")
-        f.write(";   2 = DG_SleepMs - Sleep for milliseconds (NOP for now)\n")
-        f.write(
-            ";   3 = DG_GetTicksMs - Get ticks in milliseconds (return mock value)\n"
-        )
-        f.write(";   4 = DG_GetKey - Get keyboard input (return 0 for now)\n")
-        f.write(";   5 = DG_SetWindowTitle - Set window title (NOP for now)\n\n")
+    if args.emit_bin:
+        write_binary_image(args.emit_bin, instr_entries, data_words)
+        print(f"Wrote binary image {args.emit_bin} ({os.path.getsize(args.emit_bin)} bytes)")
 
-        # Catch-all ECALL handler - advances PC regardless of syscall number
-        # This is needed because the e-graph may have multiple values for reg 17
-        f.write("; Catch-all ECALL handler - just advance PC\n")
-        f.write("; (Syscall-specific handling can be done by the host application)\n")
-        f.write("(rule ((= current-pc (pc))\n")
-        f.write("       (= (mem current-pc) (Instruction (ECALL))))\n")
-        f.write("      ((set (pc) (+ current-pc 4))))\n\n")
-
-        # DG_Init (syscall 0)
-        f.write("; DG_Init (syscall 0) - Just advance PC\n")
-        f.write("(rule ((= current-pc (pc))\n")
-        f.write("       (= (mem current-pc) (Instruction (ECALL)))\n")
-        f.write("       (= syscall-num (reg 17))\n")
-        f.write("       (= syscall-num 0))  ; a7 = 0\n")
-        f.write("      ((set (pc) (+ current-pc 4))))\n\n")
-
-        # DG_DrawFrame (syscall 1)
-        f.write(
-            "; DG_DrawFrame (syscall 1) - Trigger drawing via user-defined function\n"
-        )
-        f.write("(rule ((= current-pc (pc))\n")
-        f.write("       (= (mem current-pc) (Instruction (ECALL)))\n")
-        f.write("       (= syscall-num (reg 17))\n")
-        f.write("       (= syscall-num 1))  ; a7 = 1\n")
-        f.write("      ((set (pc) (+ current-pc 4))))\n")
-        f.write('       ; (draw "mem") is called by the host after this rule fires\n\n')
-
-        # DG_SleepMs (syscall 2)
-        f.write("; DG_SleepMs (syscall 2) - Just advance PC (no actual sleep)\n")
-        f.write("(rule ((= current-pc (pc))\n")
-        f.write("       (= (mem current-pc) (Instruction (ECALL)))\n")
-        f.write("       (= syscall-num (reg 17))\n")
-        f.write("       (= syscall-num 2))  ; a7 = 2\n")
-        f.write("      ((set (pc) (+ current-pc 4))))\n\n")
-
-        # DG_GetTicksMs (syscall 3)
-        f.write("; DG_GetTicksMs (syscall 3) - Return a mock tick count in a0\n")
-        f.write("(rule ((= current-pc (pc))\n")
-        f.write("       (= (mem current-pc) (Instruction (ECALL)))\n")
-        f.write("       (= syscall-num (reg 17))\n")
-        f.write("       (= syscall-num 3))  ; a7 = 3\n")
-        f.write("      ((set (pc) (+ current-pc 4))\n")
-        f.write("       (set (reg 10) 1000)))  ; a0 = 1000 (mock value)\n\n")
-
-        # DG_GetKey (syscall 4)
-        f.write("; DG_GetKey (syscall 4) - Return 0 (no key pressed)\n")
-        f.write("(rule ((= current-pc (pc))\n")
-        f.write("       (= (mem current-pc) (Instruction (ECALL)))\n")
-        f.write("       (= syscall-num (reg 17))\n")
-        f.write("       (= syscall-num 4))  ; a7 = 4\n")
-        f.write("      ((set (pc) (+ current-pc 4))\n")
-        f.write("       (set (reg 10) 0)))  ; a0 = 0\n\n")
-
-        # DG_SetWindowTitle (syscall 5)
-        f.write("; DG_SetWindowTitle (syscall 5) - Just advance PC\n")
-        f.write("(rule ((= current-pc (pc))\n")
-        f.write("       (= (mem current-pc) (Instruction (ECALL)))\n")
-        f.write("       (= syscall-num (reg 17))\n")
-        f.write("       (= syscall-num 5))  ; a7 = 5\n")
-        f.write("      ((set (pc) (+ current-pc 4))))\n\n")
-
-        f.write(
-            "; ============================================================================\n"
-        )
-        f.write("; DOOM Instructions (Auto-generated)\n")
-        f.write(
-            "; ============================================================================\n\n"
-        )
-
-        for addr, egg_instr in instructions:
-            f.write(f"{egg_instr}\n")
-
-        # Write data sections AFTER instructions
-        # With :merge new, data will overlay instructions at the same addresses
-        # This is needed for byte loads from string literals in the text section
-        if data_lines:
-            f.write("\n")
-            for line in data_lines:
-                f.write(f"{line}\n")
-            f.write("\n")
-
-    print(f"Parsed {len(instructions)} instructions to {output_file}")
-    if data_lines:
-        data_count = len([l for l in data_lines if l.startswith("(set")])
-        print(f"Included {data_count} data/bss memory entries")
+    print(f"Parsed {len(instructions)} instructions -> {len(instr_entries)} egglog entries in {args.output_file}")
+    if not args.no_fusion:
+        print(f"Macro-op fusion: {sum(fusion_stats.values())} pairs fused ({fusion_stats})")
+    if data_words:
+        print(f"Included {len(data_words)} sparse non-zero data words (0 BSS lines)")
 
 
 if __name__ == "__main__":

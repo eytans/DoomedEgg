@@ -61,7 +61,7 @@ impl HeatmapViz {
 }
 
 impl UserDefinedCommand for HeatmapViz {
-    fn update(&self, egraph: &mut EGraph, args: &[Expr]) -> Result<Option<CommandOutput>, Error> {
+    fn update(&self, egraph: &mut EGraph, args: &[Expr]) -> Result<Vec<CommandOutput>, Error> {
         // First argument: function name to visualize
         let func_name = match args.get(0) {
             Some(Expr::Lit(_, egglog::ast::Literal::String(s))) => s.to_string(),
@@ -95,9 +95,8 @@ impl UserDefinedCommand for HeatmapViz {
         })?;
 
         let non_black = pixels.iter().filter(|&&p| p != 0xFF000000).count();
-        Ok(Some(CommandOutput::String(format!(
-            "Heatmap updated: {} non-background pixels", non_black
-        ))))
+        println!("Heatmap updated: {} non-background pixels", non_black);
+        Ok(vec![])
     }
 }
 
