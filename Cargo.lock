@@ -894,7 +894,7 @@ checksum = "d0881ea181b1df73ff77ffaaf9c7544ecc11e82fba9b5f27b262a3c73a332555"
 [[package]]
 name = "egglog"
 version = "3.0.0"
-source = "git+https://github.com/eytans/egglog.git?branch=eytan%2Fsupport_draw#732a49423a90843352f6c6cc50c3502c8a8c92bc"
+source = "git+https://github.com/eytans/egglog.git?branch=eytan%2Fsupport_draw#c93e019426e75ddeca8fe75812faea7534d740c8"
 dependencies = [
  "chrono",
  "clap",
@@ -927,7 +927,7 @@ dependencies = [
 [[package]]
 name = "egglog-add-primitive"
 version = "3.0.0"
-source = "git+https://github.com/eytans/egglog.git?branch=eytan%2Fsupport_draw#732a49423a90843352f6c6cc50c3502c8a8c92bc"
+source = "git+https://github.com/eytans/egglog.git?branch=eytan%2Fsupport_draw#c93e019426e75ddeca8fe75812faea7534d740c8"
 dependencies = [
  "quote",
  "syn 2.0.114",
@@ -936,7 +936,7 @@ dependencies = [
 [[package]]
 name = "egglog-ast"
 version = "3.0.0"
-source = "git+https://github.com/eytans/egglog.git?branch=eytan%2Fsupport_draw#732a49423a90843352f6c6cc50c3502c8a8c92bc"
+source = "git+https://github.com/eytans/egglog.git?branch=eytan%2Fsupport_draw#c93e019426e75ddeca8fe75812faea7534d740c8"
 dependencies = [
  "ordered-float",
 ]
@@ -944,7 +944,7 @@ dependencies = [
 [[package]]
 name = "egglog-bridge"
 version = "3.0.0"
-source = "git+https://github.com/eytans/egglog.git?branch=eytan%2Fsupport_draw#732a49423a90843352f6c6cc50c3502c8a8c92bc"
+source = "git+https://github.com/eytans/egglog.git?branch=eytan%2Fsupport_draw#c93e019426e75ddeca8fe75812faea7534d740c8"
 dependencies = [
  "anyhow",
  "egglog-concurrency",
@@ -966,7 +966,7 @@ dependencies = [
 [[package]]
 name = "egglog-concurrency"
 version = "3.0.0"
-source = "git+https://github.com/eytans/egglog.git?branch=eytan%2Fsupport_draw#732a49423a90843352f6c6cc50c3502c8a8c92bc"
+source = "git+https://github.com/eytans/egglog.git?branch=eytan%2Fsupport_draw#c93e019426e75ddeca8fe75812faea7534d740c8"
 dependencies = [
  "arc-swap",
  "bumpalo",
@@ -978,7 +978,7 @@ dependencies = [
 [[package]]
 name = "egglog-core-relations"
 version = "3.0.0"
-source = "git+https://github.com/eytans/egglog.git?branch=eytan%2Fsupport_draw#732a49423a90843352f6c6cc50c3502c8a8c92bc"
+source = "git+https://github.com/eytans/egglog.git?branch=eytan%2Fsupport_draw#c93e019426e75ddeca8fe75812faea7534d740c8"
 dependencies = [
  "anyhow",
  "bumpalo",
@@ -1006,12 +1006,12 @@ dependencies = [
 [[package]]
 name = "egglog-numeric-id"
 version = "3.0.0"
-source = "git+https://github.com/eytans/egglog.git?branch=eytan%2Fsupport_draw#732a49423a90843352f6c6cc50c3502c8a8c92bc"
+source = "git+https://github.com/eytans/egglog.git?branch=eytan%2Fsupport_draw#c93e019426e75ddeca8fe75812faea7534d740c8"
 
 [[package]]
 name = "egglog-reports"
 version = "3.0.0"
-source = "git+https://github.com/eytans/egglog.git?branch=eytan%2Fsupport_draw#732a49423a90843352f6c6cc50c3502c8a8c92bc"
+source = "git+https://github.com/eytans/egglog.git?branch=eytan%2Fsupport_draw#c93e019426e75ddeca8fe75812faea7534d740c8"
 dependencies = [
  "clap",
  "hashbrown 0.16.1",
@@ -1025,7 +1025,7 @@ dependencies = [
 [[package]]
 name = "egglog-union-find"
 version = "3.0.0"
-source = "git+https://github.com/eytans/egglog.git?branch=eytan%2Fsupport_draw#732a49423a90843352f6c6cc50c3502c8a8c92bc"
+source = "git+https://github.com/eytans/egglog.git?branch=eytan%2Fsupport_draw#c93e019426e75ddeca8fe75812faea7534d740c8"
 dependencies = [
  "crossbeam",
  "egglog-concurrency",

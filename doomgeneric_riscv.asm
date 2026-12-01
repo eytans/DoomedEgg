@@ -16851,18 +16851,18 @@ Disassembly of section .text:
 8000fe8c:	00008067          	ret
 
 8000fe90 <FixedMul>:
-8000fe90:	ff010113          	addi	sp,sp,-16
-8000fe94:	00058613          	mv	a2,a1
-8000fe98:	41f5d693          	srai	a3,a1,0x1f
-8000fe9c:	41f55593          	srai	a1,a0,0x1f
-8000fea0:	00112623          	sw	ra,12(sp)
-8000fea4:	7052e0ef          	jal	8003eda8 <__muldi3>
-8000fea8:	00c12083          	lw	ra,12(sp)
-8000feac:	01055513          	srli	a0,a0,0x10
-8000feb0:	01059593          	slli	a1,a1,0x10
-8000feb4:	00a5e533          	or	a0,a1,a0
-8000feb8:	01010113          	addi	sp,sp,16
-8000febc:	00008067          	ret
+8000fe90:	02b51633          	mulh	a2,a0,a1
+8000fe94:	02b50533          	mul	a0,a0,a1
+8000fe98:	01055513          	srli	a0,a0,0x10
+8000fe9c:	01061613          	slli	a2,a2,0x10
+8000fea0:	00c56533          	or	a0,a0,a2
+8000fea4:	00008067          	ret
+8000fea8:	00000013          	nop
+8000feac:	00000013          	nop
+8000feb0:	00000013          	nop
+8000feb4:	00000013          	nop
+8000feb8:	00000013          	nop
+8000febc:	00000013          	nop
 
 8000fec0 <FixedDiv>:
 8000fec0:	ff010113          	addi	sp,sp,-16
@@ -66274,105 +66274,105 @@ Disassembly of section .text:
 8003ed80:	fc5ff06f          	j	8003ed44 <__truncdfsf2+0x108>
 
 8003ed84 <__mulsi3>:
-8003ed84:	00050613          	mv	a2,a0
-8003ed88:	00000513          	li	a0,0
-8003ed8c:	0015f693          	andi	a3,a1,1
-8003ed90:	00068463          	beqz	a3,8003ed98 <__mulsi3+0x14>
-8003ed94:	00c50533          	add	a0,a0,a2
-8003ed98:	0015d593          	srli	a1,a1,0x1
-8003ed9c:	00161613          	slli	a2,a2,0x1
-8003eda0:	fe0596e3          	bnez	a1,8003ed8c <__mulsi3+0x8>
-8003eda4:	00008067          	ret
+8003ed84:	02b50533          	mul	a0,a0,a1
+8003ed88:	00008067          	ret
+8003ed8c:	00000013          	nop
+8003ed90:	00000013          	nop
+8003ed94:	00000013          	nop
+8003ed98:	00000013          	nop
+8003ed9c:	00000013          	nop
+8003eda0:	00000013          	nop
+8003eda4:	00000013          	nop
 
 8003eda8 <__muldi3>:
-8003eda8:	00050e13          	mv	t3,a0
-8003edac:	ff010113          	addi	sp,sp,-16
-8003edb0:	00068313          	mv	t1,a3
-8003edb4:	00112623          	sw	ra,12(sp)
-8003edb8:	00060513          	mv	a0,a2
-8003edbc:	000e0893          	mv	a7,t3
-8003edc0:	00060693          	mv	a3,a2
-8003edc4:	00000713          	li	a4,0
-8003edc8:	00000793          	li	a5,0
-8003edcc:	00000813          	li	a6,0
-8003edd0:	0016fe93          	andi	t4,a3,1
-8003edd4:	00171613          	slli	a2,a4,0x1
-8003edd8:	000e8a63          	beqz	t4,8003edec <__muldi3+0x44>
-8003eddc:	01088833          	add	a6,a7,a6
-8003ede0:	00e787b3          	add	a5,a5,a4
-8003ede4:	01183733          	sltu	a4,a6,a7
-8003ede8:	00f707b3          	add	a5,a4,a5
-8003edec:	01f8d713          	srli	a4,a7,0x1f
-8003edf0:	0016d693          	srli	a3,a3,0x1
-8003edf4:	00e66733          	or	a4,a2,a4
-8003edf8:	00189893          	slli	a7,a7,0x1
-8003edfc:	fc069ae3          	bnez	a3,8003edd0 <__muldi3+0x28>
-8003ee00:	00058663          	beqz	a1,8003ee0c <__muldi3+0x64>
-8003ee04:	f81ff0ef          	jal	8003ed84 <__mulsi3>
-8003ee08:	00a787b3          	add	a5,a5,a0
-8003ee0c:	00030a63          	beqz	t1,8003ee20 <__muldi3+0x78>
-8003ee10:	000e0513          	mv	a0,t3
-8003ee14:	00030593          	mv	a1,t1
-8003ee18:	f6dff0ef          	jal	8003ed84 <__mulsi3>
-8003ee1c:	00f507b3          	add	a5,a0,a5
-8003ee20:	00c12083          	lw	ra,12(sp)
-8003ee24:	00080513          	mv	a0,a6
-8003ee28:	00078593          	mv	a1,a5
-8003ee2c:	01010113          	addi	sp,sp,16
-8003ee30:	00008067          	ret
+8003eda8:	02c53733          	mulhu	a4,a0,a2
+8003edac:	02d507b3          	mul	a5,a0,a3
+8003edb0:	02c58833          	mul	a6,a1,a2
+8003edb4:	02c50533          	mul	a0,a0,a2
+8003edb8:	00f705b3          	add	a1,a4,a5
+8003edbc:	010585b3          	add	a1,a1,a6
+8003edc0:	00008067          	ret
+8003edc4:	00000013          	nop
+8003edc8:	00000013          	nop
+8003edcc:	00000013          	nop
+8003edd0:	00000013          	nop
+8003edd4:	00000013          	nop
+8003edd8:	00000013          	nop
+8003eddc:	00000013          	nop
+8003ede0:	00000013          	nop
+8003ede4:	00000013          	nop
+8003ede8:	00000013          	nop
+8003edec:	00000013          	nop
+8003edf0:	00000013          	nop
+8003edf4:	00000013          	nop
+8003edf8:	00000013          	nop
+8003edfc:	00000013          	nop
+8003ee00:	00000013          	nop
+8003ee04:	00000013          	nop
+8003ee08:	00000013          	nop
+8003ee0c:	00000013          	nop
+8003ee10:	00000013          	nop
+8003ee14:	00000013          	nop
+8003ee18:	00000013          	nop
+8003ee1c:	00000013          	nop
+8003ee20:	00000013          	nop
+8003ee24:	00000013          	nop
+8003ee28:	00000013          	nop
+8003ee2c:	00000013          	nop
+8003ee30:	00000013          	nop
 
 8003ee34 <__divsi3>:
-8003ee34:	06054063          	bltz	a0,8003ee94 <__umodsi3+0x10>
-8003ee38:	0605c663          	bltz	a1,8003eea4 <__umodsi3+0x20>
+8003ee34:	02b54533          	div	a0,a0,a1
+8003ee38:	00008067          	ret
 
 8003ee3c <__hidden___udivsi3>:
-8003ee3c:	00058613          	mv	a2,a1
-8003ee40:	00050593          	mv	a1,a0
-8003ee44:	fff00513          	li	a0,-1
-8003ee48:	02060c63          	beqz	a2,8003ee80 <__hidden___udivsi3+0x44>
-8003ee4c:	00100693          	li	a3,1
-8003ee50:	00b67a63          	bgeu	a2,a1,8003ee64 <__hidden___udivsi3+0x28>
-8003ee54:	00c05863          	blez	a2,8003ee64 <__hidden___udivsi3+0x28>
-8003ee58:	00161613          	slli	a2,a2,0x1
-8003ee5c:	00169693          	slli	a3,a3,0x1
-8003ee60:	feb66ae3          	bltu	a2,a1,8003ee54 <__hidden___udivsi3+0x18>
-8003ee64:	00000513          	li	a0,0
-8003ee68:	00c5e663          	bltu	a1,a2,8003ee74 <__hidden___udivsi3+0x38>
-8003ee6c:	40c585b3          	sub	a1,a1,a2
-8003ee70:	00d56533          	or	a0,a0,a3
-8003ee74:	0016d693          	srli	a3,a3,0x1
-8003ee78:	00165613          	srli	a2,a2,0x1
-8003ee7c:	fe0696e3          	bnez	a3,8003ee68 <__hidden___udivsi3+0x2c>
-8003ee80:	00008067          	ret
+8003ee3c:	00050613          	mv	a2,a0
+8003ee40:	02b65533          	divu	a0,a2,a1
+8003ee44:	02b675b3          	remu	a1,a2,a1
+8003ee48:	00008067          	ret
+8003ee4c:	00000013          	nop
+8003ee50:	00000013          	nop
+8003ee54:	00000013          	nop
+8003ee58:	00000013          	nop
+8003ee5c:	00000013          	nop
+8003ee60:	00000013          	nop
+8003ee64:	00000013          	nop
+8003ee68:	00000013          	nop
+8003ee6c:	00000013          	nop
+8003ee70:	00000013          	nop
+8003ee74:	00000013          	nop
+8003ee78:	00000013          	nop
+8003ee7c:	00000013          	nop
+8003ee80:	00000013          	nop
 
 8003ee84 <__umodsi3>:
-8003ee84:	00008293          	mv	t0,ra
-8003ee88:	fb5ff0ef          	jal	8003ee3c <__hidden___udivsi3>
-8003ee8c:	00058513          	mv	a0,a1
-8003ee90:	00028067          	jr	t0
-8003ee94:	40a00533          	neg	a0,a0
-8003ee98:	00b04863          	bgtz	a1,8003eea8 <__umodsi3+0x24>
-8003ee9c:	40b005b3          	neg	a1,a1
-8003eea0:	f9dff06f          	j	8003ee3c <__hidden___udivsi3>
-8003eea4:	40b005b3          	neg	a1,a1
-8003eea8:	00008293          	mv	t0,ra
-8003eeac:	f91ff0ef          	jal	8003ee3c <__hidden___udivsi3>
-8003eeb0:	40a00533          	neg	a0,a0
-8003eeb4:	00028067          	jr	t0
+8003ee84:	02b57533          	remu	a0,a0,a1
+8003ee88:	00008067          	ret
+8003ee8c:	00000013          	nop
+8003ee90:	00000013          	nop
+8003ee94:	00000013          	nop
+8003ee98:	00000013          	nop
+8003ee9c:	00000013          	nop
+8003eea0:	00000013          	nop
+8003eea4:	00000013          	nop
+8003eea8:	00000013          	nop
+8003eeac:	00000013          	nop
+8003eeb0:	00000013          	nop
+8003eeb4:	00000013          	nop
 
 8003eeb8 <__modsi3>:
-8003eeb8:	00008293          	mv	t0,ra
-8003eebc:	0005ca63          	bltz	a1,8003eed0 <__modsi3+0x18>
-8003eec0:	00054c63          	bltz	a0,8003eed8 <__modsi3+0x20>
-8003eec4:	f79ff0ef          	jal	8003ee3c <__hidden___udivsi3>
-8003eec8:	00058513          	mv	a0,a1
-8003eecc:	00028067          	jr	t0
-8003eed0:	40b005b3          	neg	a1,a1
-8003eed4:	fe0558e3          	bgez	a0,8003eec4 <__modsi3+0xc>
-8003eed8:	40a00533          	neg	a0,a0
-8003eedc:	f61ff0ef          	jal	8003ee3c <__hidden___udivsi3>
-8003eee0:	40b00533          	neg	a0,a1
-8003eee4:	00028067          	jr	t0
+8003eeb8:	02b56533          	rem	a0,a0,a1
+8003eebc:	00008067          	ret
+8003eec0:	00000013          	nop
+8003eec4:	00000013          	nop
+8003eec8:	00000013          	nop
+8003eecc:	00000013          	nop
+8003eed0:	00000013          	nop
+8003eed4:	00000013          	nop
+8003eed8:	00000013          	nop
+8003eedc:	00000013          	nop
+8003eee0:	00000013          	nop
+8003eee4:	00000013          	nop
 
 8003eee8 <__clzsi2>:
 8003eee8:	000107b7          	lui	a5,0x10

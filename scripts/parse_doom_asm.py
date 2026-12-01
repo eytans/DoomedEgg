@@ -102,6 +102,15 @@ OP_MAP: Dict[str, Tuple[int, int]] = {
     "SH":    (8, 1),
     "SB":    (8, 2),
     "ECALL": (9, 0),
+    # RV32M multiply / divide extension
+    "MUL":    (10, 0),
+    "MULH":   (10, 1),
+    "MULHSU": (10, 2),
+    "MULHU":  (10, 3),
+    "DIV":    (10, 4),
+    "DIVU":   (10, 5),
+    "REM":    (10, 6),
+    "REMU":   (10, 7),
 }
 
 TAG_ADDI = 0
@@ -114,25 +123,42 @@ TAG_JUMP = 6
 TAG_LOAD_SUB = 7
 TAG_STORE_SUB = 8
 TAG_ECALL = 9
-TAG_LI32 = 10
-TAG_LUI_LW = 11
-TAG_SHADD = 12
-TAG_MV_JAL = 13
-TAG_ADDI_BNE = 14
-TAG_EXT_MACRO = 15
+TAG_MULDIV = 10
+TAG_LI32 = 11
+TAG_LUI_LW = 12
+TAG_SHADD = 13
+TAG_MV_JAL = 14
+TAG_ADDI_BNE = 15
+TAG_ADDI_ADDI = 16
+TAG_LW_LW = 17
+TAG_SW_SW = 18
+TAG_LW_ADDI = 19
+TAG_ADDI_SW = 20
+TAG_SW_ADDI = 21
+TAG_LBU3 = 22
+TAG_SLL_OR = 23
+TAG_SW_ADDI_ADDI = 24
+TAG_LW3 = 25
+TAG_SW3 = 26
+TAG_ADD_LBU = 27
+TAG_ADDI_ADD_BNE = 28
+TAG_ADDI_SB_BNE = 29
+TAG_LBU_LW = 30
+TAG_BEQ_BNE = 31
 
-EXT_ADDI_ADDI = 0
-EXT_LW_LW = 1
-EXT_SW_SW = 2
-EXT_LW_ADDI = 3
-EXT_ADDI_SW = 4
-EXT_SW_ADDI = 5
+# Backward-compatible aliases for pair fusion tests
+EXT_ADDI_ADDI = TAG_ADDI_ADDI
+EXT_LW_LW = TAG_LW_LW
+EXT_SW_SW = TAG_SW_SW
+EXT_LW_ADDI = TAG_LW_ADDI
+EXT_ADDI_SW = TAG_ADDI_SW
+EXT_SW_ADDI = TAG_SW_ADDI
 
 
 @dataclass
 class DecodedInstr:
     addr: int
-    mnemonic: str  # canonical RV32I mnemonic (key in OP_MAP)
+    mnemonic: str  # canonical RV32IM mnemonic (key in OP_MAP)
     rd: int = 0
     rs1: int = 0
     rs2: int = 0
@@ -141,106 +167,210 @@ class DecodedInstr:
     def packed(self) -> int:
         tag, sub = OP_MAP[self.mnemonic]
         if tag in (TAG_ADDI, TAG_LW):
-            return (self.imm << 14) | ((self.rs1 & 31) << 9) | ((self.rd & 31) << 4) | tag
+            return (self.imm << 15) | ((self.rs1 & 31) << 10) | ((self.rd & 31) << 5) | tag
         if tag == TAG_SW:
-            return (self.imm << 14) | ((self.rs2 & 31) << 9) | ((self.rs1 & 31) << 4) | tag
+            return (self.imm << 15) | ((self.rs2 & 31) << 10) | ((self.rs1 & 31) << 5) | tag
         if tag == TAG_BRANCH:
             return (
-                (self.imm << 17)
-                | ((self.rs2 & 31) << 12)
-                | ((self.rs1 & 31) << 7)
-                | ((sub & 7) << 4)
+                (self.imm << 18)
+                | ((self.rs2 & 31) << 13)
+                | ((self.rs1 & 31) << 8)
+                | ((sub & 7) << 5)
                 | tag
             )
         if tag == TAG_ALU_R:
             return (
-                ((self.rs2 & 31) << 18)
-                | ((self.rs1 & 31) << 13)
-                | ((self.rd & 31) << 8)
-                | ((sub & 15) << 4)
+                ((self.rs2 & 31) << 19)
+                | ((self.rs1 & 31) << 14)
+                | ((self.rd & 31) << 9)
+                | ((sub & 15) << 5)
                 | tag
             )
         if tag == TAG_ALU_I_OTH:
             return (
-                (self.imm << 18)
-                | ((self.rs1 & 31) << 13)
-                | ((self.rd & 31) << 8)
-                | ((sub & 15) << 4)
+                (self.imm << 19)
+                | ((self.rs1 & 31) << 14)
+                | ((self.rd & 31) << 9)
+                | ((sub & 15) << 5)
                 | tag
             )
         if tag == TAG_JUMP:
             return (
-                (self.imm << 16)
-                | ((self.rs1 & 31) << 11)
-                | ((self.rd & 31) << 6)
-                | ((sub & 3) << 4)
+                (self.imm << 17)
+                | ((self.rs1 & 31) << 12)
+                | ((self.rd & 31) << 7)
+                | ((sub & 3) << 5)
                 | tag
             )
         if tag == TAG_LOAD_SUB:
             return (
-                (self.imm << 17)
-                | ((self.rs1 & 31) << 12)
-                | ((self.rd & 31) << 7)
-                | ((sub & 7) << 4)
+                (self.imm << 18)
+                | ((self.rs1 & 31) << 13)
+                | ((self.rd & 31) << 8)
+                | ((sub & 7) << 5)
                 | tag
             )
         if tag == TAG_STORE_SUB:
             return (
-                (self.imm << 16)
-                | ((self.rs2 & 31) << 11)
-                | ((self.rs1 & 31) << 6)
-                | ((sub & 3) << 4)
+                (self.imm << 17)
+                | ((self.rs2 & 31) << 12)
+                | ((self.rs1 & 31) << 7)
+                | ((sub & 3) << 5)
                 | tag
             )
         if tag == TAG_ECALL:
             return TAG_ECALL
+        if tag == TAG_MULDIV:
+            return (
+                ((self.rs2 & 31) << 18)
+                | ((self.rs1 & 31) << 13)
+                | ((self.rd & 31) << 8)
+                | ((sub & 7) << 5)
+                | tag
+            )
         raise ValueError(f"Unhandled tag {tag} for {self.mnemonic}")
 
 
 def pack_li32(rd: int, val32: int, tag: int = TAG_LI32) -> int:
-    return ((val32 & 0xFFFFFFFF) << 9) | ((rd & 31) << 4) | tag
+    return ((val32 & 0xFFFFFFFF) << 10) | ((rd & 31) << 5) | tag
 
 
 def pack_shadd(rd: int, rs1: int, rs2: int, sh: int) -> int:
     return (
-        ((sh & 31) << 19)
-        | ((rs2 & 31) << 14)
-        | ((rs1 & 31) << 9)
-        | ((rd & 31) << 4)
+        ((sh & 31) << 20)
+        | ((rs2 & 31) << 15)
+        | ((rs1 & 31) << 10)
+        | ((rd & 31) << 5)
         | TAG_SHADD
     )
 
 
 def pack_mv_jal(rd_mv: int, rs1_mv: int, rd_jal: int, off: int) -> int:
     return (
-        (off << 19)
-        | ((rd_jal & 31) << 14)
-        | ((rs1_mv & 31) << 9)
-        | ((rd_mv & 31) << 4)
+        (off << 20)
+        | ((rd_jal & 31) << 15)
+        | ((rs1_mv & 31) << 10)
+        | ((rd_mv & 31) << 5)
         | TAG_MV_JAL
     )
 
 
 def pack_addi_bne(r: int, rs2: int, imm8: int, off: int) -> int:
     return (
-        (off << 22)
-        | ((imm8 & 255) << 14)
-        | ((rs2 & 31) << 9)
-        | ((r & 31) << 4)
+        (off << 23)
+        | ((imm8 & 255) << 15)
+        | ((rs2 & 31) << 10)
+        | ((r & 31) << 5)
         | TAG_ADDI_BNE
     )
 
 
-def pack_ext_pair(sub: int, fa: int, fb: int, fc: int, fd: int, imm1: int, imm2: int) -> int:
+def pack_ext_pair(tag: int, fa: int, fb: int, fc: int, fd: int, imm1: int, imm2: int) -> int:
     return (
-        (imm2 << 39)
-        | ((imm1 & 4095) << 27)
-        | ((fd & 31) << 22)
-        | ((fc & 31) << 17)
-        | ((fb & 31) << 12)
-        | ((fa & 31) << 7)
-        | ((sub & 7) << 4)
-        | TAG_EXT_MACRO
+        (imm2 << 37)
+        | ((imm1 & 4095) << 25)
+        | ((fd & 31) << 20)
+        | ((fc & 31) << 15)
+        | ((fb & 31) << 10)
+        | ((fa & 31) << 5)
+        | (tag & 31)
+    )
+
+
+def pack_lbu3(base: int, r1: int, r2: int, r3: int, off1: int, off2: int, off3: int) -> int:
+    return (
+        ((off3 & 255) << 41)
+        | ((off2 & 255) << 33)
+        | ((off1 & 255) << 25)
+        | ((r3 & 31) << 20)
+        | ((r2 & 31) << 15)
+        | ((r1 & 31) << 10)
+        | ((base & 31) << 5)
+        | TAG_LBU3
+    )
+
+
+def pack_sll_or(rd1: int, rs1: int, rs2: int, rd2: int, other: int) -> int:
+    return (
+        ((other & 31) << 25)
+        | ((rd2 & 31) << 20)
+        | ((rs2 & 31) << 15)
+        | ((rs1 & 31) << 10)
+        | ((rd1 & 31) << 5)
+        | TAG_SLL_OR
+    )
+
+
+def pack_3x12(tag: int, a: int, b: int, c: int, d: int, imm0: int, imm1: int, imm2: int) -> int:
+    return (
+        ((imm2 & 4095) << 49)
+        | ((imm1 & 4095) << 37)
+        | ((imm0 & 4095) << 25)
+        | ((d & 31) << 20)
+        | ((c & 31) << 15)
+        | ((b & 31) << 10)
+        | ((a & 31) << 5)
+        | (tag & 31)
+    )
+
+
+def pack_add_lbu(rd1: int, rs1: int, rs2: int, rd2: int, off: int) -> int:
+    return (
+        (off << 25)
+        | ((rd2 & 31) << 20)
+        | ((rs2 & 31) << 15)
+        | ((rs1 & 31) << 10)
+        | ((rd1 & 31) << 5)
+        | TAG_ADD_LBU
+    )
+
+
+def pack_addi_add_bne(cnt: int, dst: int, stride: int, lim: int, imm8: int, off: int) -> int:
+    return (
+        (off << 33)
+        | ((imm8 & 255) << 25)
+        | ((lim & 31) << 20)
+        | ((stride & 31) << 15)
+        | ((dst & 31) << 10)
+        | ((cnt & 31) << 5)
+        | TAG_ADDI_ADD_BNE
+    )
+
+
+def pack_addi_sb_bne(ptr: int, val: int, r1: int, r2: int, imm1: int, off_sb: int, off_br: int) -> int:
+    return (
+        (off_br << 49)
+        | ((off_sb & 4095) << 37)
+        | ((imm1 & 4095) << 25)
+        | ((r2 & 31) << 20)
+        | ((r1 & 31) << 15)
+        | ((val & 31) << 10)
+        | ((ptr & 31) << 5)
+        | TAG_ADDI_SB_BNE
+    )
+
+
+def pack_lbu_lw(r1: int, b1: int, r2: int, b2: int, off1: int, off2: int) -> int:
+    return (
+        ((off2 & 4095) << 37)
+        | ((off1 & 4095) << 25)
+        | ((b2 & 31) << 20)
+        | ((r2 & 31) << 15)
+        | ((b1 & 31) << 10)
+        | ((r1 & 31) << 5)
+        | TAG_LBU_LW
+    )
+
+
+def pack_beq_bne(a1: int, b1: int, a2: int, b2: int, off1: int, off2: int) -> int:
+    return (
+        ((off2 & 16383) << 39)
+        | ((off1 & 16383) << 25)
+        | ((b2 & 31) << 20)
+        | ((a2 & 31) << 15)
+        | ((b1 & 31) << 10)
+        | ((a1 & 31) << 5)
+        | TAG_BEQ_BNE
     )
 
 
@@ -327,7 +457,10 @@ def parse_instruction(line: str) -> Optional[DecodedInstr]:
                 imm=parse_immediate(operands[2]),
             )
 
-        if mnemonic in ("ADD", "SUB", "SLL", "SLT", "SLTU", "XOR", "SRL", "SRA", "OR", "AND"):
+        if mnemonic in (
+            "ADD", "SUB", "SLL", "SLT", "SLTU", "XOR", "SRL", "SRA", "OR", "AND",
+            "MUL", "MULH", "MULHSU", "MULHU", "DIV", "DIVU", "REM", "REMU",
+        ):
             return DecodedInstr(
                 address, mnemonic,
                 rd=parse_register(operands[0]),
@@ -463,6 +596,16 @@ def emit_entries_with_fusion(
     """
     entries: List[Tuple[int, int]] = []
     stats: Dict[str, int] = {
+        "lbu3": 0,
+        "lw3": 0,
+        "sw3": 0,
+        "sw-addi-addi": 0,
+        "addi-add-bne": 0,
+        "addi-sb-bne": 0,
+        "sll-or": 0,
+        "add-lbu": 0,
+        "lbu-lw": 0,
+        "beq-bne": 0,
         "li32": 0,
         "lui-lw": 0,
         "shadd": 0,
@@ -479,8 +622,106 @@ def emit_entries_with_fusion(
     i = 0
     while i < n:
         a = instructions[i]
-        fused = False
-        if enable_fusion and i + 1 < n:
+        fused_len = 0
+
+        # ---- 3-instruction general RV32IM fusions (preserve unfused addr+4 and addr+8) ----
+        if enable_fusion and i + 2 < n:
+            b = instructions[i + 1]
+            c = instructions[i + 2]
+            if b.addr == a.addr + 4 and c.addr == a.addr + 8:
+                bw = b.packed()
+                cw = c.packed()
+                # LBU3: 3 consecutive LBU from same base
+                if (
+                    a.mnemonic == "LBU" and b.mnemonic == "LBU" and c.mnemonic == "LBU"
+                    and a.rs1 == b.rs1 == c.rs1
+                    and a.rd != 0 and b.rd != 0 and c.rd != 0
+                    and a.rd != a.rs1 and b.rd != a.rs1
+                    and len({a.rd, b.rd, c.rd}) == 3
+                    and -128 <= a.imm <= 127 and -128 <= b.imm <= 127 and -128 <= c.imm <= 127
+                ):
+                    entries.append((a.addr, pack_lbu3(a.rs1, a.rd, b.rd, c.rd, a.imm, b.imm, c.imm)))
+                    entries.append((b.addr, bw))
+                    entries.append((c.addr, cw))
+                    stats["lbu3"] += 1
+                    fused_len = 3
+                # LW3: 3 consecutive LW from same base
+                elif (
+                    a.mnemonic == "LW" and b.mnemonic == "LW" and c.mnemonic == "LW"
+                    and a.rs1 == b.rs1 == c.rs1
+                    and a.rd != 0 and b.rd != 0 and c.rd != 0
+                    and a.rd != a.rs1 and b.rd != a.rs1
+                    and len({a.rd, b.rd, c.rd}) == 3
+                    and -2048 <= a.imm <= 2047 and -2048 <= b.imm <= 2047 and -2048 <= c.imm <= 2047
+                ):
+                    entries.append((a.addr, pack_3x12(TAG_LW3, a.rs1, a.rd, b.rd, c.rd, a.imm, b.imm, c.imm)))
+                    entries.append((b.addr, bw))
+                    entries.append((c.addr, cw))
+                    stats["lw3"] += 1
+                    fused_len = 3
+                # SW3: 3 consecutive SW to 4-byte-aligned distinct offsets from same base
+                # (guarantees pairwise distinct word addresses even for unaligned base)
+                elif (
+                    a.mnemonic == "SW" and b.mnemonic == "SW" and c.mnemonic == "SW"
+                    and a.rs1 == b.rs1 == c.rs1
+                    and -2048 <= a.imm <= 2047 and -2048 <= b.imm <= 2047 and -2048 <= c.imm <= 2047
+                    and (a.imm & 3) == 0 and (b.imm & 3) == 0 and (c.imm & 3) == 0
+                    and len({a.imm, b.imm, c.imm}) == 3
+                ):
+                    entries.append((a.addr, pack_3x12(TAG_SW3, a.rs1, a.rs2, b.rs2, c.rs2, a.imm, b.imm, c.imm)))
+                    entries.append((b.addr, bw))
+                    entries.append((c.addr, cw))
+                    stats["sw3"] += 1
+                    fused_len = 3
+                # SW-ADDI-ADDI: sw val, off(ptr); addi r1, r1, imm1; addi r2, r2, imm2
+                elif (
+                    a.mnemonic == "SW" and b.mnemonic == "ADDI" and c.mnemonic == "ADDI"
+                    and b.rd != 0 and b.rd == b.rs1
+                    and c.rd != 0 and c.rd == c.rs1
+                    and b.rd != c.rd
+                    and -2048 <= a.imm <= 2047 and -2048 <= b.imm <= 2047 and -2048 <= c.imm <= 2047
+                ):
+                    entries.append((a.addr, pack_3x12(TAG_SW_ADDI_ADDI, a.rs1, a.rs2, b.rd, c.rd, a.imm, b.imm, c.imm)))
+                    entries.append((b.addr, bw))
+                    entries.append((c.addr, cw))
+                    stats["sw-addi-addi"] += 1
+                    fused_len = 3
+                # ADDI-ADD-BNE: addi cnt, cnt, imm8; add dst, dst, stride; bne cnt, lim, off (skip self-loop)
+                elif (
+                    a.mnemonic == "ADDI" and a.rd != 0 and a.rs1 == a.rd and -128 <= a.imm <= 127
+                    and b.mnemonic == "ADD" and b.rd != 0 and b.rd != a.rd
+                    and c.mnemonic == "BNE" and c.imm != -8
+                ):
+                    stride = None
+                    if b.rs1 == b.rd and b.rs2 != a.rd and b.rs2 != b.rd:
+                        stride = b.rs2
+                    elif b.rs2 == b.rd and b.rs1 != a.rd and b.rs1 != b.rd:
+                        stride = b.rs1
+                    lim = None
+                    if c.rs1 == a.rd and c.rs2 != a.rd and c.rs2 != b.rd:
+                        lim = c.rs2
+                    elif c.rs2 == a.rd and c.rs1 != a.rd and c.rs1 != b.rd:
+                        lim = c.rs1
+                    if stride is not None and lim is not None:
+                        entries.append((a.addr, pack_addi_add_bne(a.rd, b.rd, stride, lim, a.imm, c.imm)))
+                        entries.append((b.addr, bw))
+                        entries.append((c.addr, cw))
+                        stats["addi-add-bne"] += 1
+                        fused_len = 3
+                # ADDI-SB-BNE: addi ptr, ptr, imm1; sb val, off_sb(ptr); bne r1, r2, off_br (skip self-loop)
+                elif (
+                    a.mnemonic == "ADDI" and a.rd != 0 and a.rs1 == a.rd and -2048 <= a.imm <= 2047
+                    and b.mnemonic == "SB" and b.rs1 == a.rd and b.rs2 != a.rd and -2048 <= b.imm <= 2047
+                    and c.mnemonic == "BNE" and c.imm != -8 and -8192 <= c.imm <= 8191
+                ):
+                    entries.append((a.addr, pack_addi_sb_bne(a.rd, b.rs2, c.rs1, c.rs2, a.imm, b.imm, c.imm)))
+                    entries.append((b.addr, bw))
+                    entries.append((c.addr, cw))
+                    stats["addi-sb-bne"] += 1
+                    fused_len = 3
+
+        # ---- 2-instruction general RV32IM fusions (preserve unfused addr+4) ----
+        if fused_len == 0 and enable_fusion and i + 1 < n:
             b = instructions[i + 1]
             if b.addr == a.addr + 4:
                 bw = b.packed()
@@ -490,34 +731,59 @@ def emit_entries_with_fusion(
                     entries.append((a.addr, pack_li32(a.rd, val32, TAG_LI32)))
                     entries.append((b.addr, bw))
                     stats["li32"] += 1
-                    fused = True
+                    fused_len = 2
                 # 2. AUIPC rd, hi + ADDI rd, rd, lo -> LI32
                 elif a.mnemonic == "AUIPC" and b.mnemonic == "ADDI" and a.rd != 0 and b.rd == a.rd and b.rs1 == a.rd:
                     val32 = (a.addr + (a.imm << 12) + b.imm) & 0xFFFFFFFF
                     entries.append((a.addr, pack_li32(a.rd, val32, TAG_LI32)))
                     entries.append((b.addr, bw))
                     stats["li32"] += 1
-                    fused = True
+                    fused_len = 2
                 # 3. LUI rd, hi + LW rd, lo(rd) -> LUI-LW
                 elif a.mnemonic == "LUI" and b.mnemonic == "LW" and a.rd != 0 and b.rd == a.rd and b.rs1 == a.rd:
                     addr32 = ((a.imm << 12) + b.imm) & 0xFFFFFFFF
                     entries.append((a.addr, pack_li32(a.rd, addr32, TAG_LUI_LW)))
                     entries.append((b.addr, bw))
                     stats["lui-lw"] += 1
-                    fused = True
+                    fused_len = 2
                 # 4. SLLI rd, rs1, sh + ADD rd, rd, rs2 (or rs2, rd) -> SHADD
                 elif a.mnemonic == "SLLI" and b.mnemonic == "ADD" and a.rd != 0 and b.rd == a.rd:
                     if b.rs1 == a.rd and b.rs2 != a.rd:
                         entries.append((a.addr, pack_shadd(a.rd, a.rs1, b.rs2, a.imm)))
                         entries.append((b.addr, bw))
                         stats["shadd"] += 1
-                        fused = True
+                        fused_len = 2
                     elif b.rs2 == a.rd and b.rs1 != a.rd:
                         entries.append((a.addr, pack_shadd(a.rd, a.rs1, b.rs1, a.imm)))
                         entries.append((b.addr, bw))
                         stats["shadd"] += 1
-                        fused = True
-                # 5. MV rd_mv, rs1_mv + JAL rd_jal, off (rd_mv != rd_jal, skip self-loop b.imm == -4) -> MV-JAL
+                        fused_len = 2
+                # 5. SLL rd1, rs1, rs2 + OR rd2, other, rd1 -> SLL-OR
+                elif a.mnemonic == "SLL" and b.mnemonic == "OR" and a.rd != 0 and b.rd != 0 and ((b.rs1 == a.rd) ^ (b.rs2 == a.rd)):
+                    other = b.rs2 if b.rs1 == a.rd else b.rs1
+                    entries.append((a.addr, pack_sll_or(a.rd, a.rs1, a.rs2, b.rd, other)))
+                    entries.append((b.addr, bw))
+                    stats["sll-or"] += 1
+                    fused_len = 2
+                # 6. ADD rd1, rs1, rs2 + LBU rd2, off(rd1) -> ADD-LBU
+                elif a.mnemonic == "ADD" and b.mnemonic == "LBU" and a.rd != 0 and b.rd != 0 and b.rs1 == a.rd and -2048 <= b.imm <= 2047:
+                    entries.append((a.addr, pack_add_lbu(a.rd, a.rs1, a.rs2, b.rd, b.imm)))
+                    entries.append((b.addr, bw))
+                    stats["add-lbu"] += 1
+                    fused_len = 2
+                # 7. LBU r1, off1(b1) + LW r2, off2(b2) -> LBU-LW
+                elif a.mnemonic == "LBU" and b.mnemonic == "LW" and a.rd != 0 and b.rd != 0 and a.rd != b.rd and -2048 <= a.imm <= 2047 and -2048 <= b.imm <= 2047:
+                    entries.append((a.addr, pack_lbu_lw(a.rd, a.rs1, b.rd, b.rs1, a.imm, b.imm)))
+                    entries.append((b.addr, bw))
+                    stats["lbu-lw"] += 1
+                    fused_len = 2
+                # 8. BEQ a1, b1, off1 + BNE a2, b2, off2 -> BEQ-BNE (skip self-loops)
+                elif a.mnemonic == "BEQ" and b.mnemonic == "BNE" and a.imm != 0 and b.imm != -4 and -8192 <= a.imm <= 8191 and -8192 <= b.imm <= 8191:
+                    entries.append((a.addr, pack_beq_bne(a.rs1, a.rs2, b.rs1, b.rs2, a.imm, b.imm)))
+                    entries.append((b.addr, bw))
+                    stats["beq-bne"] += 1
+                    fused_len = 2
+                # 9. MV rd_mv, rs1_mv + JAL rd_jal, off (rd_mv != rd_jal, skip self-loop b.imm == -4) -> MV-JAL
                 elif (
                     a.mnemonic == "ADDI" and a.imm == 0 and a.rd != 0
                     and b.mnemonic == "JAL" and b.rd != a.rd and b.imm != -4
@@ -525,8 +791,8 @@ def emit_entries_with_fusion(
                     entries.append((a.addr, pack_mv_jal(a.rd, a.rs1, b.rd, b.imm)))
                     entries.append((b.addr, bw))
                     stats["mv-jal"] += 1
-                    fused = True
-                # 6. ADDI r, r, imm8 + BNE r, rs2, off (or BNE rs2, r, off) -> ADDI-BNE
+                    fused_len = 2
+                # 10. ADDI r, r, imm8 + BNE r, rs2, off (or BNE rs2, r, off) -> ADDI-BNE
                 #    Skip self-loop (b.imm == -4) so (pc) always changes value on taken branches.
                 elif (
                     a.mnemonic == "ADDI" and a.rd != 0 and a.rs1 == a.rd
@@ -536,15 +802,15 @@ def emit_entries_with_fusion(
                         entries.append((a.addr, pack_addi_bne(a.rd, b.rs2, a.imm, b.imm)))
                         entries.append((b.addr, bw))
                         stats["addi-bne"] += 1
-                        fused = True
+                        fused_len = 2
                     elif b.rs2 == a.rd and b.rs1 != a.rd:
                         entries.append((a.addr, pack_addi_bne(a.rd, b.rs1, a.imm, b.imm)))
                         entries.append((b.addr, bw))
                         stats["addi-bne"] += 1
-                        fused = True
-                # 7-12. General RV32I pair macros under tag 15 (12-bit signed immediates,
-                #       preserving unfused addr+4 for 100% indirect JALR soundness).
-                #       Avoid stealing `b` if `b` + next forms a hot `ADDI-BNE` loop latch.
+                        fused_len = 2
+                # 11-16. General RV32I pair macros (12-bit signed immediates,
+                #        preserving unfused addr+4 for 100% indirect JALR soundness).
+                #        Avoid stealing `b` if `b` + next forms a hot `ADDI-BNE` loop latch.
                 elif -2048 <= a.imm <= 2047 and -2048 <= b.imm <= 2047 and not (
                     i + 2 < n
                     and b.mnemonic == "ADDI"
@@ -563,35 +829,35 @@ def emit_entries_with_fusion(
                         entries.append((a.addr, pack_ext_pair(EXT_ADDI_ADDI, a.rd, a.rs1, b.rd, b.rs1, a.imm, b.imm)))
                         entries.append((b.addr, bw))
                         stats["addi-addi"] += 1
-                        fused = True
+                        fused_len = 2
                     elif a.mnemonic == "LW" and b.mnemonic == "LW":
                         entries.append((a.addr, pack_ext_pair(EXT_LW_LW, a.rd, a.rs1, b.rd, b.rs1, a.imm, b.imm)))
                         entries.append((b.addr, bw))
                         stats["lw-lw"] += 1
-                        fused = True
+                        fused_len = 2
                     elif a.mnemonic == "SW" and b.mnemonic == "SW":
                         entries.append((a.addr, pack_ext_pair(EXT_SW_SW, a.rs1, a.rs2, b.rs1, b.rs2, a.imm, b.imm)))
                         entries.append((b.addr, bw))
                         stats["sw-sw"] += 1
-                        fused = True
+                        fused_len = 2
                     elif a.mnemonic == "LW" and b.mnemonic == "ADDI":
                         entries.append((a.addr, pack_ext_pair(EXT_LW_ADDI, a.rd, a.rs1, b.rd, b.rs1, a.imm, b.imm)))
                         entries.append((b.addr, bw))
                         stats["lw-addi"] += 1
-                        fused = True
+                        fused_len = 2
                     elif a.mnemonic == "ADDI" and b.mnemonic == "SW":
                         entries.append((a.addr, pack_ext_pair(EXT_ADDI_SW, a.rd, a.rs1, b.rs1, b.rs2, a.imm, b.imm)))
                         entries.append((b.addr, bw))
                         stats["addi-sw"] += 1
-                        fused = True
+                        fused_len = 2
                     elif a.mnemonic == "SW" and b.mnemonic == "ADDI":
                         entries.append((a.addr, pack_ext_pair(EXT_SW_ADDI, a.rs1, a.rs2, b.rd, b.rs1, a.imm, b.imm)))
                         entries.append((b.addr, bw))
                         stats["sw-addi"] += 1
-                        fused = True
+                        fused_len = 2
 
-        if fused:
-            i += 2
+        if fused_len > 0:
+            i += fused_len
         else:
             entries.append((a.addr, a.packed()))
             i += 1
